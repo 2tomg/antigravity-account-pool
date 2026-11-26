@@ -4,6 +4,33 @@
 
 ---
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/overview-dark.png" alt="深色液态玻璃主面板" width="320"><br>
+      <sub><b>深色液态玻璃主面板</b>（3D 标题、热切换仪表与账号卡片）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/proxy-glass-select.png" alt="内置代理节点与玻璃下拉菜单" width="320"><br>
+      <sub><b>内置代理与玻璃下拉菜单</b>（Clash/V2Ray 导入与全局节点）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/multi-conversation.png" alt="多对话独立路由与账号详情" width="320"><br>
+      <sub><b>多对话独立分流与分组明细</b>（并发隔离路由与模型权限）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/overview-light.png" alt="浅色主题自适应" width="320"><br>
+      <sub><b>浅色主题自适应</b>（随 Antigravity 宿主自动切换明暗配色）</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 核心特性
 
 ### 1. 多账号双桶额度实时监控
@@ -175,6 +202,8 @@ antigravity-account-pool/
 ├── launch.bat                      双击一键热切换启动器（支持 --norelay / --keep）
 ├── deploy-ssh.ps1                  Linux SSH 远程一键部署与加密同步脚本
 ├── README.md                       说明文档
+├── docs/
+│   └── screenshots/                README 界面预览截图
 ├── hooks/
 │   └── guard.mjs                   Hook 入口（预检与 429 换号续跑拦截）
 ├── scripts/
