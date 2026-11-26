@@ -28,12 +28,19 @@ export function accountHealth(account, { now = Date.now(), lowPct = LOW_PCT } = 
   const token = account?.__token || null;
 
   if (account?.disabled) {
+    const isAuto = account.disabledSource === 'auto'
+      || (Boolean(account.disabledReason) && account.disabledReason !== '手动停用');
+    const dead = Boolean(q.needsReauth || isFatalRefreshError(q.error) || isFatalRefreshError(q.refreshError));
     return {
       state: 'disabled',
       label: '已停用',
-      detail: account.disabledReason || '手动停用',
-      needsReauth: false,
-      severity: 0,
+      detail: dead
+        ? '授权已失效，需重新登录'
+        : (isAuto
+          ? `${account.disabledReason || '临时停用'}（恢复可用后将自动启用）`
+          : (account.disabledReason || '手动停用')),
+      needsReauth: dead,
+      severity: dead ? 3 : 0,
     };
   }
 

@@ -178,7 +178,7 @@ let proxyStoreMtime = 0;
 let proxyRuntimeMtime = 0;
 let lastStatCheckMs = 0;
 const TOS_STRIKES_BEFORE_DISABLE = 5;
-const bannedByRelay = new Set();
+const bannedByRelay = new Map(); // accountId -> bannedAtMs
 
 function reloadPoolIfChanged() {
   const now = Date.now();
@@ -210,8 +210,16 @@ function reloadPoolIfChanged() {
 
     for (const acct of fresh.accounts) {
       if (bannedByRelay.has(acct.id)) {
-        acct.disabled = true;
-        acct.disabledReason = acct.disabledReason || 'Google 账号因违反服务条款被停用（TOS_VIOLATION）';
+        const bannedAt = bannedByRelay.get(acct.id);
+        const recAt = acct.recoveredAt ? Date.parse(acct.recoveredAt) : 0;
+        if (!acct.disabled && recAt && recAt >= bannedAt) {
+          bannedByRelay.delete(acct.id);
+          tokenCache.delete(acct.id);
+          log(`relay auto-unbanned recovered account ${acct.email}`);
+        } else {
+          acct.disabled = true;
+          acct.disabledReason = acct.disabledReason || 'Google 账号因违反服务条款被停用（TOS_VIOLATION）';
+        }
       }
     }
 
@@ -430,13 +438,15 @@ function noteUpstreamStatus(acct, status, path, bodyText = '') {
 
     log(`upstream 403 TOS on ${acct.email} (${strikes} strikes) — taking out of rotation`);
     acct.disabled = true;
+    acct.disabledSource = 'auto';
     acct.disabledReason = `连续 ${strikes} 次 403（TOS_VIOLATION），已暂时停用`;
     acct.disabledAt = new Date().toISOString();
-    bannedByRelay.add(acct.id);
+    bannedByRelay.set(acct.id, Date.now());
     tokenCache.delete(acct.id);
     for (const [k, v] of affinity) if (v.accountId === acct.id) affinity.delete(k);
     persistAccountPatch(acct.id, {
       disabled: true,
+      disabledSource: 'auto',
       disabledReason: acct.disabledReason,
       disabledAt: acct.disabledAt,
     });
@@ -690,8 +700,15 @@ const server = createServer(async (req, res) => {
     if (Array.isArray(body.unbanIds)) {
       for (const uid of body.unbanIds) {
         bannedByRelay.delete(uid);
+        tokenCache.delete(uid);
         const existing = state.pool.accounts.find((a) => a.id === uid);
-        if (existing?.quota) existing.quota.tosStrikes = 0;
+        if (existing) {
+          existing.disabled = false;
+          delete existing.disabledReason;
+          delete existing.disabledSource;
+          existing.disabledAt = null;
+          if (existing.quota) existing.quota.tosStrikes = 0;
+        }
       }
     }
 
@@ -711,6 +728,8 @@ const server = createServer(async (req, res) => {
             pinned: Boolean(inc.pinned),
             disabled: Boolean(inc.disabled),
             disabledReason: inc.disabledReason ?? null,
+            disabledSource: inc.disabledSource ?? null,
+            recoveredAt: inc.recoveredAt ?? null,
             tokenCipher: inc.tokenCipher ?? null,
             tokenMeta: inc.tokenMeta ?? null,
             quota: inc.quota ? { ...inc.quota } : {},
@@ -723,6 +742,8 @@ const server = createServer(async (req, res) => {
           if (inc.pinned !== undefined) acct.pinned = Boolean(inc.pinned);
           acct.disabled = Boolean(inc.disabled);
           if (inc.disabledReason !== undefined) acct.disabledReason = inc.disabledReason;
+          if (inc.disabledSource !== undefined) acct.disabledSource = inc.disabledSource;
+          if (inc.recoveredAt !== undefined) acct.recoveredAt = inc.recoveredAt;
           if (inc.tokenCipher && inc.tokenCipher !== acct.tokenCipher) {
             acct.tokenCipher = inc.tokenCipher;
             tokenCache.delete(acct.id);
@@ -732,7 +753,16 @@ const server = createServer(async (req, res) => {
             acct.quota = { ...(acct.quota || {}), ...inc.quota };
           }
         }
-        if (bannedByRelay.has(acct.id)) acct.disabled = true;
+        if (bannedByRelay.has(acct.id)) {
+          const bannedAt = bannedByRelay.get(acct.id);
+          const recAt = inc.recoveredAt ? Date.parse(inc.recoveredAt) : 0;
+          if (!inc.disabled && recAt && recAt >= bannedAt) {
+            bannedByRelay.delete(acct.id);
+            tokenCache.delete(acct.id);
+          } else {
+            acct.disabled = true;
+          }
+        }
         applied++;
       }
 
@@ -1202,6 +1232,26 @@ export function relaySetActive(accountId) {
 
   log(`relay active -> ${acct.email} (was ${state.pool.accounts.find((a) => a.id === previous)?.email ?? 'none'})`);
   return { ok: true, email: acct.email, previousId: previous };
+}
+
+export function relayUnbanAccounts(accountIds = []) {
+  const list = Array.isArray(accountIds) ? accountIds : [accountIds];
+  let unbanned = 0;
+  for (const id of list) {
+    if (!id) continue;
+    bannedByRelay.delete(id);
+    tokenCache.delete(id);
+    const acct = state.pool?.accounts?.find((a) => a.id === id);
+    if (acct) {
+      acct.disabled = false;
+      delete acct.disabledReason;
+      delete acct.disabledSource;
+      acct.disabledAt = null;
+      if (acct.quota) acct.quota.tosStrikes = 0;
+      unbanned++;
+    }
+  }
+  return unbanned;
 }
 
 export function relayActiveId() {

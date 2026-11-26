@@ -199,6 +199,17 @@ export function publicAccount(account, activeId) {
     source: account.source ?? null,
     disabled: Boolean(account.disabled),
     disabledReason: account.disabledReason ?? null,
+    disabledSource: account.disabledSource ?? null,
+    disabledAt: account.disabledAt ?? null,
+    recoveredAt: account.recoveredAt ?? null,
+    autoRecoverable: isAutoRecoverableDisabled(account),
+    recovery: account.recovery ? {
+      nextProbeAt: account.recovery.nextProbeAt ?? null,
+      lastProbeAt: account.recovery.lastProbeAt ?? null,
+      lastRecoveredAt: account.recovery.lastRecoveredAt ?? null,
+      failStreak: account.recovery.failStreak ?? 0,
+      lastProbeError: account.recovery.lastProbeError ?? null,
+    } : null,
     addedAt: account.addedAt ?? null,
     lastUsedAt: account.lastUsedAt ?? null,
     isActive: account.id === activeId,
@@ -733,6 +744,126 @@ export async function fetchProjectId(accessToken, { proxyUrl = null } = {}) {
   };
 }
 
+export const RECOVERY_BACKOFF_SEC = [180, 300, 600, 1800, 3600];
+const RECOVERY_FLAP_WINDOW_MS = 15 * 60 * 1000;
+
+export function isAutoRecoverableDisabled(account) {
+  if (!account?.disabled) return false;
+  if (account.disabledSource === 'manual') return false;
+  if (account.disabledSource === 'auto') return true;
+  return Boolean(account.disabledReason) && account.disabledReason !== '手动停用';
+}
+
+export function computeNextRecoveryProbeAt(account, {
+  now = Date.now(),
+  networkError = false,
+  needsReauth = false,
+  resetTime = null,
+  isDisableEvent = false,
+  error = null,
+} = {}) {
+  const rec = account?.recovery || {};
+  let failStreak;
+  if (isDisableEvent) {
+    const recentRecovery = account?.recoveredAt && (now - Date.parse(account.recoveredAt) < RECOVERY_FLAP_WINDOW_MS);
+    failStreak = recentRecovery ? (rec.failStreak ?? 0) + 1 : 0;
+  } else if (networkError) {
+    failStreak = rec.failStreak ?? 0;
+  } else if (needsReauth) {
+    failStreak = Math.max(rec.failStreak ?? 0, 1);
+  } else {
+    failStreak = (rec.failStreak ?? 0) + 1;
+  }
+
+  let delayMs;
+  if (networkError) delayMs = 120 * 1000;
+  else if (needsReauth) delayMs = 3600 * 1000;
+  else delayMs = RECOVERY_BACKOFF_SEC[Math.min(failStreak, RECOVERY_BACKOFF_SEC.length - 1)] * 1000;
+
+  let nextMs = now + delayMs;
+  if (!isDisableEvent && !networkError && !needsReauth && resetTime) {
+    const resetMs = Date.parse(resetTime);
+    if (Number.isFinite(resetMs) && resetMs > now) {
+      nextMs = Math.min(Math.max(resetMs + 30000, now + 60000), now + 24 * 3600 * 1000);
+    }
+  }
+
+  return {
+    failStreak,
+    lastProbeAt: isDisableEvent ? (rec.lastProbeAt ?? null) : new Date(now).toISOString(),
+    lastRecoveredAt: rec.lastRecoveredAt ?? account?.recoveredAt ?? null,
+    lastProbeOk: isDisableEvent ? (rec.lastProbeOk ?? null) : false,
+    lastProbeError: isDisableEvent ? null : (error ? String(error).slice(0, 160) : null),
+    nextProbeAt: new Date(nextMs).toISOString(),
+  };
+}
+
+export function isRecoveryProbeDue(account, { now = Date.now(), force = false } = {}) {
+  if (!isAutoRecoverableDisabled(account)) return false;
+  if (force) return true;
+  if (account.recovery?.nextProbeAt) {
+    const t = Date.parse(account.recovery.nextProbeAt);
+    return !Number.isFinite(t) || now >= t;
+  }
+  if (account.disabledAt) {
+    const t = Date.parse(account.disabledAt);
+    return !Number.isFinite(t) || now >= t + RECOVERY_BACKOFF_SEC[0] * 1000;
+  }
+  return true;
+}
+
+export async function checkAccountEligibility(accessToken, { proxyUrl = null } = {}) {
+  const attempts = [];
+  for (const host of [DAILY, PROD]) {
+    const r = await httpJson(`${host}/v1internal:loadCodeAssist`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': UA,
+      },
+      body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
+    }, 10000, { proxyUrl });
+    attempts.push({ host, status: r.status, ok: r.ok });
+    if (r.status === 403 || r.status === 429) {
+      return {
+        ok: false,
+        status: r.status,
+        forbidden: true,
+        error: r.data?.error?.status || r.data?.error?.message || `http ${r.status}`,
+      };
+    }
+    if (r.ok) {
+      const payload = r.data?.response ?? r.data ?? {};
+      const inelig = Array.isArray(payload?.ineligibleTiers) ? payload.ineligibleTiers : [];
+      const hasBlocking = inelig.length > 0 && (
+        (!payload?.currentTier && !payload?.paidTier)
+        || inelig.some((t) => /TOS_VIOLATION|UNSUPPORTED_LOCATION|INELIGIBLE|FORBIDDEN/i.test(String(t?.reasonCode || t?.reasonMessage || '')))
+      );
+      if (hasBlocking) {
+        return {
+          ok: false,
+          status: 200,
+          ineligible: true,
+          error: inelig[0]?.reasonMessage || inelig[0]?.reasonCode || 'account ineligible',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        projectId: payload?.cloudaicompanionProject ?? null,
+        tier: normalizeTier(payload?.paidTier?.id, payload?.currentTier?.id),
+      };
+    }
+  }
+  return {
+    ok: false,
+    status: 0,
+    network: attempts.every((a) => a.status === 0),
+    error: 'loadCodeAssist failed',
+  };
+}
+
 // ----------------------------------------------------- cross-account quota
 
 function deriveCapabilities(enabled = []) {
@@ -1091,27 +1222,30 @@ export async function refreshAllQuotas(pool, {
   resolveProxyUrl = null,
 } = {}) {
   const filterSet = Array.isArray(accountIds) && accountIds.length ? new Set(accountIds) : null;
+  const now = Date.now();
   const targets = filterSet
     ? pool.accounts.filter((a) => filterSet.has(a.id))
-    : pool.accounts.filter((a) => !a.disabled);
+    : pool.accounts.filter((a) => !a.disabled || isRecoveryProbeDue(a, { now, force }));
 
-  const now = Date.now();
   const staleMs = (pool.settings.pollSec ?? 60) * 1000;
 
   const todo = targets.filter((a) => {
+    if (a.disabled && !filterSet) return isRecoveryProbeDue(a, { now, force });
     if (force || filterSet) return true;
     const at = a.quota?.fetchedAt ? Date.parse(a.quota.fetchedAt) : 0;
     return !at || now - at > staleMs;
   });
 
   if (!todo.length) {
-    return { checked: 0, results: [] };
+    return { checked: 0, results: [], recoveredIds: [], recovered: [] };
   }
 
   // Batch decrypt all target accounts in a single PowerShell invocation.
   await warmTokenCache(todo);
 
   const results = [];
+  const recoveredIds = [];
+  const recovered = [];
   let cursor = 0;
   let completed = 0;
   const total = todo.length;
@@ -1119,10 +1253,18 @@ export async function refreshAllQuotas(pool, {
   async function worker() {
     while (cursor < todo.length) {
       const acct = todo[cursor++];
+      const isRecoveryAttempt = Boolean(acct.disabled && isAutoRecoverableDisabled(acct));
       const token = await decodeTokenAsync(acct);
       if (!token?.refresh_token) {
         if (pool.accounts.some((a) => a.id === acct.id)) {
           acct.quota = { ...(acct.quota || {}), fetchedAt: new Date().toISOString(), error: 'no refresh_token' };
+          if (isRecoveryAttempt) {
+            acct.recovery = computeNextRecoveryProbeAt(acct, {
+              now: Date.now(),
+              needsReauth: true,
+              error: 'no refresh_token',
+            });
+          }
         }
         results.push({ id: acct.id, ok: false, error: 'no refresh_token' });
         completed++;
@@ -1133,6 +1275,7 @@ export async function refreshAllQuotas(pool, {
       const proxyUrl = resolveProxyUrl ? await resolveProxyUrl(acct).catch(() => null) : null;
       const q = await fetchQuotaForToken(token, {
         preferredHost: acct.quota?.host ?? null,
+        forceRefreshToken: isRecoveryAttempt,
         proxyUrl,
       });
 
@@ -1159,19 +1302,26 @@ export async function refreshAllQuotas(pool, {
         const catAge = acct.quota?.modelCatalogAt
           ? Date.now() - Date.parse(acct.quota.modelCatalogAt)
           : Infinity;
-        const needCatalog = !q.inlineCatalog && (forceCatalog || !cachedOk || catAge > 60 * 60 * 1000);
+        const needCatalog = isRecoveryAttempt
+          ? !q.inlineCatalog
+          : (!q.inlineCatalog && (forceCatalog || !cachedOk || catAge > 60 * 60 * 1000));
         const needTier = !acct.tier || forceCatalog;
 
         const tasks = [];
         let catalogPromise = null;
         let tierPromise = null;
+        let eligPromise = null;
 
         if (needCatalog) {
           catalogPromise = fetchModelCatalog(q.accessToken, nextToken.project_id, { proxyUrl })
             .catch((e) => ({ ok: false, error: String(e?.message || e) }));
           tasks.push(catalogPromise);
         }
-        if (needTier) {
+        if (isRecoveryAttempt) {
+          eligPromise = checkAccountEligibility(q.accessToken, { proxyUrl })
+            .catch((e) => ({ ok: false, network: true, error: String(e?.message || e) }));
+          tasks.push(eligPromise);
+        } else if (needTier) {
           tierPromise = fetchProjectId(q.accessToken, { proxyUrl })
             .catch(() => ({ ok: false }));
           tasks.push(tierPromise);
@@ -1215,12 +1365,63 @@ export async function refreshAllQuotas(pool, {
           }
         }
 
-        if (tierPromise) {
+        let elig = null;
+        if (eligPromise) {
+          elig = await eligPromise;
+          if (elig?.ok && elig.tier && needTier) acct.tier = elig.tier;
+        } else if (tierPromise) {
           const proj = await tierPromise;
           if (proj?.ok && proj.tier) acct.tier = proj.tier;
         }
 
         const prevTos = acct.quota?.tosStrikes ?? 0;
+        let recoveredNow = false;
+
+        if (isRecoveryAttempt) {
+          const thresholdPct = pool.settings?.thresholdPct ?? 8;
+          const hasHeadroom = q.headroom.headroomPct === null || q.headroom.headroomPct > thresholdPct;
+          const catalogOk = Boolean(modelCatalog && Array.isArray(modelCatalog.enabled) && modelCatalog.enabled.length > 0);
+          const eligOk = Boolean(elig?.ok);
+
+          if (hasHeadroom && eligOk && catalogOk) {
+            const prevReason = acct.disabledReason || null;
+            const recoveredAt = new Date().toISOString();
+            acct.disabled = false;
+            delete acct.disabledReason;
+            delete acct.disabledSource;
+            acct.disabledAt = null;
+            acct.recoveredAt = recoveredAt;
+            acct.recovery = {
+              failStreak: acct.recovery?.failStreak ?? 0,
+              lastProbeAt: recoveredAt,
+              lastRecoveredAt: recoveredAt,
+              lastProbeOk: true,
+              lastProbeError: null,
+              nextProbeAt: null,
+            };
+            recoveredNow = true;
+            recoveredIds.push(acct.id);
+            recovered.push({ id: acct.id, email: acct.email, prevReason, pct: q.headroom.headroomPct });
+          } else {
+            const failReason = !hasHeadroom
+              ? `额度仍偏低 (${q.headroom.headroomPct}% <= ${thresholdPct}%)`
+              : (!eligOk ? (elig?.error || '上游资格校验未通过') : '模型列表暂不可用');
+            const matchBucket = (q.buckets || []).find((b) => b.bucketId === q.headroom.binding)
+              || (q.buckets || []).find((b) => b.resetTime);
+            acct.disabled = true;
+            acct.recovery = computeNextRecoveryProbeAt(acct, {
+              now: Date.now(),
+              networkError: Boolean(elig?.network),
+              resetTime: !hasHeadroom ? (matchBucket?.resetTime ?? null) : null,
+              error: failReason,
+            });
+          }
+        } else if (!acct.disabled && acct.recoveredAt && acct.recovery?.failStreak) {
+          if (Date.now() - Date.parse(acct.recoveredAt) >= RECOVERY_FLAP_WINDOW_MS) {
+            acct.recovery = { ...acct.recovery, failStreak: 0 };
+          }
+        }
+
         acct.quota = {
           fetchedAt: new Date().toISOString(),
           buckets: q.buckets,
@@ -1231,17 +1432,17 @@ export async function refreshAllQuotas(pool, {
           weeklyPct: q.headroom.weeklyPct,
           host: q.host,
           error: null,
-          tosStrikes: prevTos,
-          lastTosAt: acct.quota?.lastTosAt ?? null,
+          tosStrikes: recoveredNow ? 0 : prevTos,
+          lastTosAt: recoveredNow ? null : (acct.quota?.lastTosAt ?? null),
           modelCatalog,
           catalogError,
           modelCatalogAt: (q.inlineCatalog || catalogPromise) && modelCatalog
             ? new Date().toISOString()
             : (acct.quota?.modelCatalogAt ?? null),
         };
-        results.push({ id: acct.id, ok: true, pct: q.headroom.headroomPct });
+        results.push({ id: acct.id, ok: true, pct: q.headroom.headroomPct, recovered: recoveredNow });
         completed++;
-        onProgress?.({ completed, total, accountId: acct.id, ok: true });
+        onProgress?.({ completed, total, accountId: acct.id, ok: true, recovered: recoveredNow });
       } else {
         const network = Boolean(q.network);
         acct.quota = {
@@ -1259,6 +1460,15 @@ export async function refreshAllQuotas(pool, {
         } else {
           delete acct.quota.staleSince;
         }
+        if (isRecoveryAttempt) {
+          acct.disabled = true;
+          acct.recovery = computeNextRecoveryProbeAt(acct, {
+            now: Date.now(),
+            networkError: network,
+            needsReauth: Boolean(q.needsReauth || q.tokenDead),
+            error: acct.quota.error,
+          });
+        }
         results.push({ id: acct.id, ok: false, network, error: acct.quota.error });
         completed++;
         onProgress?.({ completed, total, accountId: acct.id, ok: false });
@@ -1267,7 +1477,7 @@ export async function refreshAllQuotas(pool, {
   }
 
   await Promise.all(Array.from({ length: Math.min(concurrency, todo.length) }, worker));
-  return { checked: todo.length, results };
+  return { checked: todo.length, results, recoveredIds, recovered };
 }
 
 export function rankCandidates(pool, { excludeId = null, thresholdPct = 8 } = {}) {

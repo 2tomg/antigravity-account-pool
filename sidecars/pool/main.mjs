@@ -20,6 +20,7 @@ import {
   refreshAccessToken, fetchUserInfo, fetchProjectId, fetchModelCatalog,
   accountIdFor, encodeTokenAsync, warmTokenCache, extractTokenMeta,
   getDpapiCacheStats, describeModelLimit, pruneConversationBindings,
+  isRecoveryProbeDue, computeNextRecoveryProbeAt,
 } from './lib/pool.mjs';
 import {
   parseManualInput, buildSanitizedExport,
@@ -33,7 +34,7 @@ import {
   startFlow, getFlow, listFlows, cancelFlow, forgetFlow, openInBrowser,
 } from './lib/oauth-flow.mjs';
 import { accountHealth, recordAvailability, availabilityFor } from './lib/health.mjs';
-import { startRelay, relayStatus, relaySetActive, relayBindConversation,
+import { startRelay, relayStatus, relaySetActive, relayBindConversation, relayUnbanAccounts,
   connectRemoteRelay, remoteSetActive, remoteSyncPool, remoteBindConversation,
 } from './relay.mjs';
 import { listTrajectories } from './lib/session.mjs';
@@ -198,7 +199,7 @@ async function poll({ force = false, forceCatalog = false, accountIds = null } =
 
   if (!isTargeted) {
     state.polling = true;
-    const enabledCount = state.pool.accounts.filter((a) => !a.disabled).length;
+    const enabledCount = state.pool.accounts.filter((a) => !a.disabled || isRecoveryProbeDue(a, { force })).length;
     state.pollProgress = {
       running: true,
       completed: 0,
@@ -224,12 +225,26 @@ async function poll({ force = false, forceCatalog = false, accountIds = null } =
         }
       },
     });
+    const recoveredIds = Array.isArray(res.recoveredIds) ? res.recoveredIds : [];
+    if (Array.isArray(res.recovered) && res.recovered.length) {
+      for (const rec of res.recovered) {
+        log(`auto-recovered account ${rec.email} (headroom=${rec.pct ?? '?'}%, was: ${rec.prevReason || 'auto-disabled'})`);
+        pushEvent('account-auto-recovered', {
+          email: rec.email,
+          headroomPct: rec.pct,
+          prevReason: rec.prevReason,
+        });
+      }
+      if (relayStatus().listening) {
+        relayUnbanAccounts(recoveredIds);
+      }
+    }
     state.lastPollAt = new Date().toISOString();
     state.lastPollError = null;
     savePool(state.pool);
     bumpRev();
 
-    if (state.relay?.remote) relaySyncIfRemote().catch(() => {});
+    if (state.relay?.remote) relaySyncIfRemote({ unbanIds: recoveredIds }).catch(() => {});
     if (state.relay?.url && !isTargeted) ensureRelayAlive().catch(() => {});
 
     try {
@@ -937,8 +952,10 @@ app.api('/api/relay-report', async (body = {}) => {
 
   if (patch.disabled === true) {
     acct.disabled = true;
+    acct.disabledSource = patch.disabledSource || 'auto';
     acct.disabledReason = patch.disabledReason || '中继检测到上游持续拒绝';
     acct.disabledAt = patch.disabledAt || new Date().toISOString();
+    acct.recovery = computeNextRecoveryProbeAt(acct, { now: Date.now(), isDisableEvent: true });
     changed = true;
     pushEvent('relay-disable', { email: acct.email, reason: acct.disabledReason });
   }
@@ -1188,14 +1205,24 @@ app.api('/api/account', async (body = {}) => {
     const disabling = act === 'disable';
     acct.disabled = disabling;
     if (disabling) {
+      acct.disabledSource = body.source === 'auto' ? 'auto' : 'manual';
       acct.disabledReason = body.reason ? String(body.reason) : '手动停用';
       acct.disabledAt = new Date().toISOString();
+      if (acct.disabledSource === 'manual') delete acct.recovery;
       pruneConversationBindings(state.pool);
     } else {
       delete acct.disabledReason;
+      delete acct.disabledSource;
+      delete acct.recovery;
       acct.disabledAt = null;
-      if (acct.quota) acct.quota.tosStrikes = 0;
+      acct.recoveredAt = new Date().toISOString();
+      if (acct.quota) {
+        acct.quota.tosStrikes = 0;
+        acct.quota.forbidden = false;
+        acct.quota.error = null;
+      }
       unbanIds.push(acct.id);
+      if (relayStatus().listening) relayUnbanAccounts(unbanIds);
     }
     pushEvent('account-' + act, { email: acct.email });
   } else if (act === 'pin' || act === 'unpin') {

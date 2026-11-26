@@ -760,6 +760,15 @@ function buildAccountInnerHtml(a, state) {
     </div>
   ` : '';
 
+  const recoveryNote = (a.disabled && a.autoRecoverable && !needsReauth) ? (() => {
+    const ms = a.recovery?.nextProbeAt ? (Date.parse(a.recovery.nextProbeAt) - Date.now()) : NaN;
+    const msg = Number.isFinite(ms) && ms > 0
+      ? `将于 ${fmtReset(a.recovery.nextProbeAt)}后自动尝试恢复`
+      : '下轮轮询自动检测恢复（恢复可用后将自动启用）';
+    const tip = a.recovery?.lastProbeError ? `上次检测：${a.recovery.lastProbeError}` : '系统将周期性校验上游资格与额度';
+    return `<div class="acct-err is-network" title="${esc(tip)}">${esc(msg)}</div>`;
+  })() : '';
+
   return `
     <div class="acct-top">
       <div class="acct-avatar">${av.svg}</div>
@@ -782,6 +791,8 @@ function buildAccountInnerHtml(a, state) {
     </div>
 
     <div class="acct-bars">${rows || '<div class="qrow muted">尚无额度数据</div>'}</div>
+
+    ${recoveryNote}
 
     ${needsReauth ? `
       <div class="reauth-row">
@@ -1249,8 +1260,19 @@ function renderProxyCard(state) {
 }
 
 function render(state) {
+  const prevById = lastState?.accounts
+    ? new Map(lastState.accounts.map((x) => [x.id, x]))
+    : null;
   lastState = state;
   if (state?.rev) lastRev = state.rev;
+  if (prevById && Array.isArray(state?.accounts)) {
+    for (const curr of state.accounts) {
+      const prev = prevById.get(curr.id);
+      if (prev?.disabled && !curr.disabled && curr.recoveredAt && curr.recoveredAt !== prev.recoveredAt) {
+        toast(`账号 ${curr.email} 已自动恢复可用`, 'ok');
+      }
+    }
+  }
   renderHeader(state);
   renderRefreshState(state);
 
