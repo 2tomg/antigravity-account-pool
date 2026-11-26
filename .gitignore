@@ -1,0 +1,19 @@
+# Local runtime logs, credentials, and build archives
+logs/
+dist/
+node_modules/
+.env
+*.bak*
+*.log
+
+# Machine-specific probes and unrelated local patches
+docs/P0-FINDINGS.md
+apply-hide-susu-ui.ps1
+scripts/hide-susu-ui.mjs
+scripts/probe.mjs
+scripts/probe-cred.mjs
+scripts/probe-quota.mjs
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db

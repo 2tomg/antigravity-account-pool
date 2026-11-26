@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "账号池",
+  "description": "多 Google 账号额度监控与自动切换。显示每个账号的 5 小时和周额度，额度见底时自动切到最空闲的账号。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "账号池",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "账号池"
+      }
+    ]
+  }
+}

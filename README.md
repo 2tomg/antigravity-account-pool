@@ -216,6 +216,7 @@ antigravity-account-pool/
 | 路径 | 说明 |
 |---|---|
 | `pool.json` | 账号库与插件配置（Token 使用 DPAPI 加密） |
+| `oauth-clients.json` | 首次启动自动从本机 Antigravity 客户端提取并缓存的 OAuth 客户端配置（也可通过环境变量覆盖） |
 | `history.json` | 各账号近期额度采样点（每号最多保留 288 条） |
 | `proxies.json` | 导入的订阅、代理节点配置与绑定关系 |
 | `bin/mihomo.exe` | 按需下载的内置代理内核可执行文件 |

@@ -1,0 +1,2230 @@
+/**
+ * Antigravity Account Pool — Liquid Glass UI controller.
+ *
+ * Features:
+ *   - Request generation fencing & sinceRev conditional polling
+ *   - Optimistic UI updates with rollback (hot switch, pin, enable/disable, delete + undo)
+ *   - Keyed DOM reconciliation & custom Liquid Glass dropdowns (GlassSelect)
+ *   - Progressive async refresh & built-in per-account/global proxy management
+ */
+
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+const CURRENT_CONV_ID = window.sidecar?.conversationId
+  || new URLSearchParams(location.search).get('conversationId')
+  || null;
+const REDUCED_MOTION = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+const el = (id) => document.getElementById(id);
+const setBtnLabel = (btn, text) => {
+  if (!btn) return;
+  const span = btn.querySelector('.specular-button__label');
+  if (span) {
+    for (const node of Array.from(span.childNodes)) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        node.textContent = text;
+        return;
+      }
+    }
+    span.appendChild(document.createTextNode(text));
+  } else {
+    btn.textContent = text;
+  }
+};
+
+const dom = {
+  envBadge: el('env-badge'),
+  poolSummary: el('pool-summary'),
+  diagBtn: el('diag-btn'),
+  refresh: el('refresh'),
+  refreshProgress: el('refresh-progress'),
+  activeCard: el('active-card'),
+  activeEmail: el('active-email'),
+  activePlan: el('active-plan'),
+  activeCap: el('active-cap'),
+  activeSub: el('active-sub'),
+  activeGaugeArc: el('active-gauge-arc'),
+  activeHead: el('active-head'),
+  modeBadge: el('mode-badge'),
+  modeText: el('mode-text'),
+  relayStats: el('relay-stats'),
+  autoSwitch: el('auto-switch'),
+  multiConv: el('multi-conv'),
+  threshold: el('threshold'),
+  thresholdOut: el('threshold-out'),
+  pollSec: el('poll-sec'),
+  cooldownSec: el('cooldown-sec'),
+  saveAdvSettings: el('save-adv-settings'),
+  convCard: el('conv-card'),
+  convToggle: el('conv-toggle'),
+  convBadge: el('conv-badge'),
+  convBodyWrap: el('conv-body-wrap'),
+  convCurrentBar: el('conv-current-bar'),
+  convList: el('conv-list'),
+  proxyToggle: el('proxy-toggle'),
+  proxyBadge: el('proxy-badge'),
+  proxyBodyWrap: el('proxy-body-wrap'),
+  proxyCoreDot: el('proxy-core-dot'),
+  proxyCoreText: el('proxy-core-text'),
+  proxyCoreInstall: el('proxy-core-install'),
+  proxyCoreRestart: el('proxy-core-restart'),
+  proxyTestAll: el('proxy-test-all'),
+  proxyGlobalSelect: el('proxy-global-select'),
+  proxySubUrl: el('proxy-sub-url'),
+  proxyImportFormat: el('proxy-import-format'),
+  proxyImportUrlBtn: el('proxy-import-url-btn'),
+  proxyRawInput: el('proxy-raw-input'),
+  proxyImportTextBtn: el('proxy-import-text-btn'),
+  proxyMsg: el('proxy-msg'),
+  proxySubList: el('proxy-sub-list'),
+  proxyNodeList: el('proxy-node-list'),
+  filterBar: el('filter-bar'),
+  filterIndicator: el('filter-indicator'),
+  sortBtn: el('sort-btn'),
+  sortLabel: el('sort-label'),
+  searchWrap: el('search-wrap'),
+  searchInput: el('search-input'),
+  accounts: el('accounts'),
+  addBtn: el('add'),
+  addPanel: el('add-panel'),
+  addClose: el('add-close'),
+  oauthStart: el('oauth-start'),
+  oauthProgress: el('oauth-progress'),
+  oauthStatus: el('oauth-status'),
+  oauthAccount: el('oauth-account'),
+  oauthCopy: el('oauth-copy'),
+  oauthReopen: el('oauth-reopen'),
+  oauthCancel: el('oauth-cancel'),
+  tokenInput: el('token-input'),
+  addSubmit: el('add-submit'),
+  addMsg: el('add-msg'),
+  logToggle: el('log-toggle'),
+  logBodyWrap: el('log-body-wrap'),
+  logList: el('log-list'),
+  diagOverlay: el('diag-overlay'),
+  diagClose: el('diag-close'),
+  diagBody: el('diag-body'),
+  diagExport: el('diag-export'),
+  toast: el('toast'),
+  toastText: el('toast-text'),
+  toastAction: el('toast-action'),
+  gselectMenu: el('gselect-menu'),
+};
+
+let lastState = null;
+let lastRev = 0;
+let pollTimer = null;
+let fastPollTimer = null;
+let reqGen = 0;
+
+// UI view state
+let activeFilter = 'all'; // all | ready | pro | issue
+const SORT_MODES = [
+  { id: 'default', label: '默认' },
+  { id: 'headroom', label: '额度' },
+  { id: 'recent', label: '最近' },
+];
+let sortIdx = 0;
+let searchQuery = '';
+const expandedIds = new Set();
+const refreshingIds = new Set();
+
+const chevronDownSvg = '<svg class="gselect-chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.6 4.4 6 7.8l3.4-3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const checkSvg = '<svg class="gselect-opt-check" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.3 6.2 4.8 8.7 9.7 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function renderGlassSelectTriggerHtml({ cls = '', attrs = '', label = '', value = '', title = '' }) {
+  return `<button class="gselect-trigger ${cls}" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" data-value="${esc(value)}" ${title ? `title="${esc(title)}"` : ''} ${attrs}><span class="gselect-label">${esc(label)}</span>${chevronDownSvg}</button>`;
+}
+
+function setGlassSelectTrigger(trigger, label, value) {
+  if (!trigger) return;
+  trigger.dataset.value = value ?? '';
+  const lbl = trigger.querySelector('.gselect-label');
+  if (lbl) lbl.textContent = label ?? '';
+}
+
+let activeSelect = null; // { trigger, options, value, focusIdx, onSelect }
+
+function closeGlassSelect({ restoreFocus = false } = {}) {
+  const cur = activeSelect;
+  if (!cur) return;
+  activeSelect = null;
+  cur.trigger?.setAttribute('aria-expanded', 'false');
+  dom.gselectMenu?.classList.add('hidden');
+  dom.gselectMenu?.classList.remove('is-up');
+  if (dom.gselectMenu) dom.gselectMenu.innerHTML = '';
+  if (restoreFocus) cur.trigger?.focus?.();
+}
+
+function positionGlassMenu(trigger) {
+  const menu = dom.gselectMenu;
+  if (!menu || !trigger) return;
+  const r = trigger.getBoundingClientRect();
+  const vw = window.innerWidth || 420;
+  const vh = window.innerHeight || 680;
+  const minW = Math.max(r.width, 168);
+  const maxW = Math.max(168, vw - 16);
+  const w = Math.min(maxW, Math.max(minW, r.width));
+  menu.style.minWidth = `${Math.round(w)}px`;
+  menu.style.maxWidth = `${Math.round(maxW)}px`;
+
+  const estH = Math.min(240, menu.scrollHeight || 180);
+  const spaceBelow = vh - r.bottom - 8;
+  const spaceAbove = r.top - 8;
+  const openUp = spaceBelow < estH && spaceAbove > spaceBelow;
+  menu.classList.toggle('is-up', openUp);
+
+  const availH = Math.max(96, Math.min(240, openUp ? spaceAbove : spaceBelow));
+  menu.style.maxHeight = `${Math.round(availH)}px`;
+
+  const renderedW = Math.min(maxW, Math.max(w, menu.offsetWidth || w));
+  const left = Math.max(8, Math.min(r.left, vw - renderedW - 8));
+  menu.style.left = `${Math.round(left)}px`;
+
+  if (openUp) {
+    const actualH = Math.min(availH, menu.scrollHeight || availH);
+    menu.style.top = `${Math.round(Math.max(8, r.top - actualH - 4))}px`;
+  } else {
+    menu.style.top = `${Math.round(r.bottom + 4)}px`;
+  }
+}
+
+function renderGlassMenuOptions() {
+  const menu = dom.gselectMenu;
+  if (!menu || !activeSelect) return;
+  const { options, value, focusIdx } = activeSelect;
+  menu.innerHTML = options.map((opt, idx) => {
+    const sel = String(opt.value) === String(value);
+    const foc = idx === focusIdx;
+    return `<button type="button" role="option" aria-selected="${sel}" class="gselect-opt ${sel ? 'is-selected' : ''} ${foc ? 'is-focused' : ''}" data-opt-idx="${idx}">${
+      opt.badge ? `<span class="gselect-opt-badge">${esc(opt.badge)}</span>` : ''
+    }<span class="gselect-opt-label">${esc(opt.label)}</span>${
+      opt.meta ? `<span class="gselect-opt-meta">${esc(opt.meta)}</span>` : ''
+    }${sel ? checkSvg : ''}</button>`;
+  }).join('');
+}
+
+function openGlassSelect(trigger, { options, value, onSelect }) {
+  if (!trigger || !dom.gselectMenu || trigger.disabled) return;
+  if (activeSelect?.trigger === trigger) {
+    closeGlassSelect({ restoreFocus: true });
+    return;
+  }
+  closeGlassSelect();
+  const selIdx = Math.max(0, options.findIndex((o) => String(o.value) === String(value)));
+  activeSelect = { trigger, options, value, focusIdx: selIdx, onSelect };
+  trigger.setAttribute('aria-expanded', 'true');
+  renderGlassMenuOptions();
+  dom.gselectMenu.classList.remove('hidden');
+  positionGlassMenu(trigger);
+  dom.gselectMenu.querySelector('.gselect-opt.is-selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+dom.gselectMenu?.addEventListener('click', (ev) => {
+  const optBtn = ev.target.closest('button[data-opt-idx]');
+  if (!optBtn || !activeSelect) return;
+  const idx = Number(optBtn.dataset.optIdx);
+  const opt = activeSelect.options[idx];
+  const { trigger, onSelect } = activeSelect;
+  closeGlassSelect({ restoreFocus: true });
+  if (opt && onSelect) onSelect(opt, trigger);
+});
+
+document.addEventListener('pointerdown', (ev) => {
+  if (!activeSelect) return;
+  if (dom.gselectMenu?.contains(ev.target) || activeSelect.trigger?.contains?.(ev.target)) return;
+  closeGlassSelect();
+}, { capture: true, passive: true });
+
+window.addEventListener('resize', () => closeGlassSelect(), { passive: true });
+window.addEventListener('scroll', (ev) => {
+  if (!activeSelect) return;
+  if (dom.gselectMenu && (ev.target === dom.gselectMenu || dom.gselectMenu.contains(ev.target))) return;
+  closeGlassSelect();
+}, { capture: true, passive: true });
+
+document.addEventListener('keydown', (ev) => {
+  if (!activeSelect) return;
+  const { options } = activeSelect;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    closeGlassSelect({ restoreFocus: true });
+  } else if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    activeSelect.focusIdx = (activeSelect.focusIdx + 1) % Math.max(1, options.length);
+    renderGlassMenuOptions();
+    dom.gselectMenu?.querySelector('.gselect-opt.is-focused')?.scrollIntoView({ block: 'nearest' });
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    activeSelect.focusIdx = (activeSelect.focusIdx - 1 + Math.max(1, options.length)) % Math.max(1, options.length);
+    renderGlassMenuOptions();
+    dom.gselectMenu?.querySelector('.gselect-opt.is-focused')?.scrollIntoView({ block: 'nearest' });
+  } else if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    const opt = options[activeSelect.focusIdx];
+    const { trigger, onSelect } = activeSelect;
+    closeGlassSelect({ restoreFocus: true });
+    if (opt && onSelect) onSelect(opt, trigger);
+  }
+});
+
+// ------------------------------------------------------------------ helpers
+
+async function api(path, body) {
+  const opts = { method: body !== undefined ? 'POST' : 'GET', headers: {} };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+    if (TOKEN) opts.headers['x-sidecar-token'] = TOKEN;
+  }
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, error: text.slice(0, 300) };
+  }
+}
+
+function hideToast() {
+  if (dom.toast.classList.contains('hidden')) return;
+  if (REDUCED_MOTION) {
+    dom.toast.classList.add('hidden');
+    return;
+  }
+  dom.toast.classList.add('is-leaving');
+  clearTimeout(toast._leaveT);
+  toast._leaveT = setTimeout(() => {
+    dom.toast.classList.add('hidden');
+    dom.toast.classList.remove('is-leaving');
+  }, 170);
+}
+
+function toast(msg, kind = 'info', ms = 3600, action = null) {
+  clearTimeout(toast._t);
+  clearTimeout(toast._leaveT);
+  dom.toastText.textContent = msg;
+  dom.toast.className = `toast glass-surface ${kind}`;
+  if (action && action.label && typeof action.onClick === 'function') {
+    dom.toastAction.textContent = action.label;
+    dom.toastAction.classList.remove('hidden');
+    dom.toastAction.onclick = () => {
+      hideToast();
+      action.onClick();
+    };
+  } else {
+    dom.toastAction.classList.add('hidden');
+    dom.toastAction.onclick = null;
+  }
+  toast._t = setTimeout(hideToast, ms);
+}
+
+function openPanel(panelEl) {
+  if (!panelEl) return;
+  clearTimeout(panelEl._closeT);
+  panelEl.classList.remove('is-closing', 'hidden');
+  if (!REDUCED_MOTION) {
+    panelEl.classList.remove('is-opening');
+    void panelEl.offsetWidth;
+    panelEl.classList.add('is-opening');
+  }
+}
+
+function closePanel(panelEl, immediate = false) {
+  if (!panelEl || panelEl.classList.contains('hidden')) return;
+  clearTimeout(panelEl._closeT);
+  if (immediate || REDUCED_MOTION) {
+    panelEl.classList.remove('is-opening', 'is-closing');
+    panelEl.classList.add('hidden');
+    return;
+  }
+  panelEl.classList.remove('is-opening');
+  panelEl.classList.add('is-closing');
+  panelEl._closeT = setTimeout(() => {
+    panelEl.classList.add('hidden');
+    panelEl.classList.remove('is-closing');
+  }, 170);
+}
+
+function moveFilterIndicator() {
+  const ind = dom.filterIndicator;
+  const activeChip = dom.filterBar?.querySelector('.chip.is-active');
+  if (!ind || !activeChip) return;
+  ind.style.width = `${activeChip.offsetWidth}px`;
+  ind.style.height = `${activeChip.offsetHeight}px`;
+  ind.style.transform = `translate3d(${activeChip.offsetLeft}px, ${activeChip.offsetTop}px, 0)`;
+  ind.style.opacity = '1';
+}
+
+function pulseActiveSwitch(targetId = null) {
+  if (REDUCED_MOTION) return;
+  dom.activeCard.classList.remove('is-switching');
+  void dom.activeCard.offsetWidth;
+  dom.activeCard.classList.add('is-switching');
+  clearTimeout(pulseActiveSwitch._t);
+  pulseActiveSwitch._t = setTimeout(() => dom.activeCard.classList.remove('is-switching'), 520);
+
+  if (targetId) {
+    const card = dom.accounts.querySelector(`.acct[data-id="${CSS.escape(targetId)}"]`);
+    if (card) {
+      card.classList.remove('is-just-activated');
+      void card.offsetWidth;
+      card.classList.add('is-just-activated');
+      setTimeout(() => card.classList.remove('is-just-activated'), 560);
+    }
+  }
+}
+
+const fmtPct = (v) => (v === null || v === undefined ? '—' : `${v}%`);
+
+function fmtAgo(iso) {
+  if (!iso) return '—';
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}秒前`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}分钟前`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}小时前`;
+  return `${Math.floor(h / 24)}天前`;
+}
+
+function fmtReset(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms)) return '';
+  if (ms <= 0) return '已重置';
+  const s = Math.floor(ms / 1000);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return h > 0 ? `${d}天${h}时` : `${d}天`;
+  if (h > 0) return m > 0 ? `${h}时${m}分` : `${h}小时`;
+  return `${Math.max(1, m)}分钟`;
+}
+
+function sourceLabel(src) {
+  if (!src) return '';
+  const map = {
+    oauth: 'OAuth',
+    sub2api: 'Sub2api',
+    'antigravity-tools': 'Tools',
+    'antigravity-live': '本机凭据',
+    manual: '手动',
+  };
+  return map[src] || src;
+}
+
+function fmtMinutes(m) {
+  if (m === null || m === undefined) return '—';
+  if (m < 60) return `${m} 分钟`;
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  if (h >= 24) return `${Math.floor(h / 24)} 天`;
+  return r ? `${h} 小时 ${r} 分` : `${h} 小时`;
+}
+
+function level(pct) {
+  if (pct === null || pct === undefined) return 'unknown';
+  const thr = Number(lastState?.settings?.thresholdPct ?? 8);
+  if (pct <= Math.max(3, thr)) return 'bad';
+  if (pct <= 25) return 'warn';
+  return 'ok';
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+/** Deterministic monochrome geometric monogram per email (no emojis or rainbow hues). */
+function avatarSvg(email) {
+  const clean = String(email || 'ag').trim();
+  const initial = (clean[0] || 'A').toUpperCase();
+  const svg = `<span aria-hidden="true">${esc(initial)}</span>`;
+  return { bg: '', svg };
+}
+
+let lastHeadPct = null;
+function animateNumber(node, targetNum, suffix = '%') {
+  if (REDUCED_MOTION || lastHeadPct === null || lastHeadPct === targetNum) {
+    lastHeadPct = targetNum;
+    node.textContent = `${targetNum}${suffix}`;
+    return;
+  }
+  const from = lastHeadPct;
+  const to = targetNum;
+  lastHeadPct = targetNum;
+  if (animateNumber._raf) cancelAnimationFrame(animateNumber._raf);
+  const start = performance.now();
+  const dur = 420;
+  function step(now) {
+    const t = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - t, 3);
+    const cur = Math.round(from + (to - from) * eased);
+    node.textContent = `${cur}${suffix}`;
+    if (t < 1) animateNumber._raf = requestAnimationFrame(step);
+    else animateNumber._raf = 0;
+  }
+  animateNumber._raf = requestAnimationFrame(step);
+}
+
+function tierBadge(tier) {
+  if (!tier) return '';
+  const t = String(tier).toUpperCase();
+  const cls = t.includes('ULTRA') ? 'is-ultra' : (t.includes('FREE') ? 'is-free' : '');
+  const label = t.includes('ULTRA') ? 'ULTRA' : (t.includes('PRO') ? 'PRO' : t);
+  return `<span class="pill pill-tier ${cls}">${esc(label)}</span>`;
+}
+
+// ------------------------------------------------------------------ render
+
+function renderHeader(state) {
+  const active = state.active || {};
+  const relay = state.relay || {};
+  const accounts = state.accounts || [];
+  const env = state.env || {};
+
+  if (env.isRemoteSsh) {
+    dom.envBadge.textContent = env.hostname ? `SSH · ${env.hostname}` : 'SSH 远程';
+    dom.envBadge.classList.remove('hidden');
+  } else {
+    dom.envBadge.classList.add('hidden');
+  }
+
+  const readyCount = accounts.filter((a) => !a.disabled && a.health?.severity <= 1).length;
+  dom.poolSummary.textContent = accounts.length
+    ? `${readyCount}/${accounts.length} 个账号可用`
+    : '暂无账号';
+
+  dom.activeEmail.textContent = active.email || '未登录 / 不在池中';
+
+  const bits = [];
+  if (active.source === 'relay') bits.push('中继路由');
+  else if (active.source === 'languageServer') bits.push('Antigravity 登录');
+  else if (active.source === 'credentialBlob') bits.push('凭据');
+  if (!active.inPool && active.email) bits.push('不在池中');
+  dom.activeSub.textContent = bits.join(' · ') || '等待状态';
+
+  const acct = accounts.find(
+    (a) => a.isActive || (active.email && a.email.toLowerCase() === active.email.toLowerCase())
+  );
+
+  const plan = state.live?.plan || acct?.tier;
+  if (plan) {
+    dom.activePlan.textContent = plan;
+    dom.activePlan.classList.remove('hidden');
+  } else {
+    dom.activePlan.classList.add('hidden');
+  }
+
+  const cat = acct?.quota?.modelCatalog;
+  if (cat) {
+    const hasNeon = Boolean(cat.capabilities?.neon);
+    dom.activeCap.textContent = hasNeon ? 'Neon 可用' : '仅基础模型';
+    dom.activeCap.className = `pill pill-cap ${hasNeon ? '' : 'is-limited'}`;
+    dom.activeCap.classList.remove('hidden');
+  } else {
+    dom.activeCap.classList.add('hidden');
+  }
+
+  // Radial gauge
+  const live = state.live?.headroom?.headroomPct;
+  const pct = live !== null && live !== undefined ? live : acct?.quota?.headroomPct;
+  const lv = level(pct);
+  const circ = 106.81;
+  if (pct !== null && pct !== undefined) {
+    const clamped = Math.max(0, Math.min(100, Number(pct)));
+    dom.activeGaugeArc.style.strokeDashoffset = (circ * (1 - clamped / 100)).toFixed(2);
+    dom.activeGaugeArc.setAttribute('class', `gauge-arc ${lv}`);
+    animateNumber(dom.activeHead, Number(pct), '%');
+    dom.activeHead.className = `active-head ${lv}`;
+  } else {
+    lastHeadPct = null;
+    dom.activeGaugeArc.style.strokeDashoffset = String(circ);
+    dom.activeGaugeArc.setAttribute('class', 'gauge-arc unknown');
+    dom.activeHead.textContent = '—';
+    dom.activeHead.className = 'active-head unknown';
+  }
+
+  const dot = dom.activeCard.querySelector('.status-dot');
+  dot.classList.toggle('warn', lv === 'warn');
+  dot.classList.toggle('bad', lv === 'bad');
+
+  renderMode(relay);
+}
+
+function renderMode(relay) {
+  const badgeText = dom.modeBadge.querySelector('span');
+  if (relay.active) {
+    badgeText.textContent = '热切换';
+    dom.modeBadge.className = 'pill pill-mode-hot';
+    dom.modeText.textContent = relay.port
+      ? `中继 :${relay.port} · 切号不断会话`
+      : '中继已接入 · 切号不断会话';
+  } else if (relay.listening) {
+    badgeText.textContent = '需重启';
+    dom.modeBadge.className = 'pill pill-mode-cold';
+    dom.modeText.textContent = lastState?.env?.isRemoteSsh
+      ? '中继就绪但未接入，请重连 SSH 或重启远端服务'
+      : '中继就绪但未接入，请通过 launch.bat 启动';
+  } else {
+    badgeText.textContent = '回落模式';
+    dom.modeBadge.className = 'pill pill-mode-off';
+    dom.modeText.textContent = relay.error
+      ? String(relay.error).slice(0, 60)
+      : '无中继，切号会重启语言服务';
+  }
+
+  const reqs = relay.stats?.requests ?? 0;
+  if (reqs > 0) {
+    dom.relayStats.textContent = `已转发 ${reqs}`;
+    dom.relayStats.classList.remove('hidden');
+  } else {
+    dom.relayStats.classList.add('hidden');
+  }
+}
+
+function renderHealth(h, availability) {
+  if (!h) return '';
+  const tone = h.severity >= 3 ? 'bad'
+    : h.severity === 2 ? 'warn'
+    : h.state === 'ready' ? 'ok'
+    : h.state === 'disabled' ? 'off'
+    : 'dim';
+  const title = [h.label, h.detail].filter(Boolean).join(' · ');
+  const uptime = availability?.uptimePct;
+  const uptimeBit = uptime !== null && uptime !== undefined && availability?.checks >= 3
+    ? `<span class="health-uptime" title="最近 ${availability.checks} 次检测可用率">${uptime}%</span>`
+    : '';
+  return `<span class="health health-${tone}" title="${esc(title)}">${esc(h.label)}${uptimeBit}</span>`;
+}
+
+function renderCapabilityBadge(a) {
+  const cat = a.quota?.modelCatalog;
+  if (!cat) return '';
+  if (a.modelLimit) {
+    return `<button class="cap-badge is-limited" type="button" data-act="toggle-detail" data-id="${esc(a.id)}" title="${esc(a.modelLimit.message)}">
+      <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M6 1.5 11 10H1L6 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M6 4.8v2.2M6 8.3v.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+      Pro 受限
+    </button>`;
+  }
+  if (cat.capabilities?.neon) {
+    return `<button class="cap-badge" type="button" data-act="toggle-detail" data-id="${esc(a.id)}" title="已开放 Neon / Argon / Carbon 等全部高级模型（点击查看明细）">
+      <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M6 1 7.2 4.8 11 6 7.2 7.2 6 11 4.8 7.2 1 6l3.8-1.2L6 1Z" fill="currentColor"/></svg>
+      Neon
+    </button>`;
+  }
+  return '';
+}
+
+function renderSpark(spark, current, id) {
+  if (!Array.isArray(spark) || spark.length < 3) return '';
+  const w = 66, h = 16;
+  const vals = spark.map((p) => p.v).filter((v) => v !== null && v !== undefined);
+  if (vals.length < 3) return '';
+  const min = Math.min(...vals), max = Math.max(...vals);
+  const span = Math.max(1, max - min);
+  const step = w / (vals.length - 1);
+  const coords = vals.map((v, i) => {
+    const x = Number((i * step).toFixed(1));
+    const y = Number((h - ((v - min) / span) * (h - 4) - 2).toFixed(1));
+    return [x, y];
+  });
+  const pts = coords.map(([x, y]) => `${x},${y}`).join(' ');
+  const areaPts = `0,${h} ${pts} ${w},${h}`;
+  const [lx, ly] = coords[coords.length - 1];
+  const gradId = `sp-${String(id).replace(/[^a-z0-9]/gi, '')}`;
+  return `<svg class="spark ${level(current)}" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="currentColor" stop-opacity="0.34"/>
+        <stop offset="100%" stop-color="currentColor" stop-opacity="0"/>
+      </linearGradient>
+    </defs>
+    <polygon points="${areaPts}" fill="url(#${gradId})"/>
+    <polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${lx}" cy="${ly}" r="1.7" fill="currentColor"/>
+  </svg>`;
+}
+
+function renderDetailsHtml(a) {
+  const q = a.quota || {};
+  const buckets = (q.buckets || []).map((b) => {
+    const name = b.bucketId === 'gemini-5h' ? 'Gemini 5h'
+      : b.bucketId === 'gemini-weekly' ? 'Gemini 周'
+      : b.bucketId === '3p-5h' ? '3P 5h'
+      : b.bucketId === '3p-weekly' ? '3P 周'
+      : (b.bucketId || b.group || '额度');
+    return `<div class="detail-bucket"><span>${esc(name)}</span><b>${fmtPct(b.pct)}</b></div>`;
+  }).join('');
+
+  const cat = q.modelCatalog;
+  const limitHtml = a.modelLimit
+    ? `<div class="detail-limit-box">${esc(a.modelLimit.message)}</div>`
+    : (cat ? `<div class="muted">已开放 ${cat.enabledCount ?? 0} 个模型${cat.disabledCount ? `，禁用 ${cat.disabledCount} 个` : ''}</div>` : '');
+
+  return `
+    ${buckets ? `<div><div class="detail-section-title">全部分组额度</div><div class="detail-buckets">${buckets}</div></div>` : ''}
+    ${limitHtml}
+    <div class="detail-note-row">
+      <input class="note-input" type="text" placeholder="添加备注（如：主力号 / 试用Pro）" value="${esc(a.note || '')}" data-id="${esc(a.id)}" maxlength="40">
+      <button class="mini mini-accent" type="button" data-act="save-note" data-id="${esc(a.id)}">保存</button>
+    </div>
+  `;
+}
+
+function buildAccountInnerHtml(a, state) {
+  const q = a.quota || {};
+  const h = a.health || null;
+  const isActive = a.isActive || (state.active?.email && a.email === state.active.email);
+  const needsReauth = Boolean(h?.needsReauth);
+  const expanded = expandedIds.has(a.id);
+
+  const av = avatarSvg(a.email);
+
+  const bar = (label, pct) => {
+    if (pct === null || pct === undefined) return '';
+    const lv = level(pct);
+    return `<div class="qrow">
+      <span class="qlabel">${label}</span>
+      <span class="qbar"><i class="${lv}" style="width:${Math.max(2, pct)}%"></i></span>
+      <span class="qval">${pct}%</span>
+    </div>`;
+  };
+  const rows = bar('5 小时', q.fiveHour) + bar('周额度', q.weekly);
+
+  const gemOrder = { 'gemini-5h': 0, 'gemini-weekly': 1 };
+  const gem = (q.buckets || [])
+    .filter((b) => (b.bucketId === 'gemini-5h' || b.bucketId === 'gemini-weekly') && b.resetTime)
+    .sort((x, y) => (gemOrder[x.bucketId] ?? 9) - (gemOrder[y.bucketId] ?? 9));
+
+  const resetPills = gem.map((b) => {
+    const k = b.bucketId === 'gemini-5h' ? '5小时' : '周';
+    const v = fmtReset(b.resetTime);
+    const exact = new Date(b.resetTime).toLocaleString('zh-CN', { hour12: false });
+    return `<span class="reset-pill" title="将于 ${esc(exact)} 重置"><span class="reset-k">${k}</span><b class="reset-v">${esc(v)}</b></span>`;
+  }).join('');
+
+  const updatedText = q.fetchedAt ? fmtAgo(q.fetchedAt) : '';
+  const updatedExact = q.fetchedAt ? new Date(q.fetchedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+  const srcText = sourceLabel(a.source);
+
+  const bindingLabel = q.binding === 'gemini-5h' ? '5 小时'
+    : q.binding === 'gemini-weekly' ? '周额度'
+    : q.binding === 'model-fallback' ? '模型级' : null;
+
+  const err = q.error && !needsReauth
+    ? `<div class="acct-err ${q.network ? 'is-network' : ''}" title="${esc(q.error)}">${
+        q.network ? '网络不可达，显示的是上次成功值' : esc(String(q.error).slice(0, 90))
+      }</div>`
+    : '';
+
+  const headCls = level(q.headroomPct);
+
+  const isIsolate = state.settings?.multiConversationMode !== 'shared';
+  const convBindings = state.conversationBindings || {};
+  const routedCount = (state.conversations || []).filter((c) => c.activeAccountId === a.id || c.boundAccountId === a.id).length;
+  const boundExplicitCount = Object.values(convBindings).filter((id) => id === a.id).length;
+  const displayConvCount = Math.max(routedCount, boundExplicitCount);
+  const inFlight = state.inFlightByAccount?.[a.id] ?? 0;
+  const isBoundToCurrent = Boolean(CURRENT_CONV_ID && convBindings[CURRENT_CONV_ID] === a.id);
+
+  const proxies = state.proxies || [];
+  const globalNode = state.globalProxyId ? proxies.find((p) => p.id === state.globalProxyId) : null;
+  const effProxy = a.effectiveProxy || null;
+  const proxyBadge = effProxy?.direct
+    ? '<span class="pill pill-proxy pill-proxy-direct" title="此账号强制直连，绕过全局代理">直连</span>'
+    : (effProxy?.name
+      ? `<span class="pill pill-proxy ${effProxy.inherited ? '' : 'pill-proxy-custom'}" title="${effProxy.inherited ? '跟随全局代理' : '独立代理节点'}：${esc(effProxy.name)}">${effProxy.inherited ? '全局 · ' : '独立 · '}${esc(effProxy.name)}</span>`
+      : '');
+  const curProxyValue = a.proxyMode === 'direct'
+    ? 'direct'
+    : (a.proxyMode === 'node' && a.proxyId ? `node:${a.proxyId}` : 'inherit');
+  const curProxyNode = a.proxyMode === 'node' && a.proxyId ? proxies.find((p) => p.id === a.proxyId) : null;
+  const curProxyLabel = curProxyValue === 'direct'
+    ? '仅此账号直连'
+    : (curProxyNode
+      ? `[${String(curProxyNode.type || '').toUpperCase()}] ${curProxyNode.name}`
+      : `跟随全局 (${globalNode ? globalNode.name : '直连'})`);
+  const proxySelectHtml = proxies.length ? `
+    <div class="acct-proxy-row">
+      <span class="acct-proxy-label">代理节点</span>
+      ${renderGlassSelectTriggerHtml({
+        cls: 'acct-proxy-select',
+        attrs: `data-acct-proxy="${esc(a.id)}" aria-label="选择此账号代理节点"`,
+        label: curProxyLabel,
+        value: curProxyValue,
+        title: curProxyLabel,
+      })}
+    </div>
+  ` : '';
+
+  return `
+    <div class="acct-top">
+      <div class="acct-avatar">${av.svg}</div>
+      <div class="acct-id-col">
+        <span class="acct-email" title="${esc(a.email)}">${esc(a.email)}</span>
+        ${a.note ? `<span class="acct-note">${esc(a.note)}</span>` : ''}
+      </div>
+      <span class="acct-head ${headCls}" title="Gemini 综合剩余（5 小时与周额度取低者）">${needsReauth ? '—' : fmtPct(q.headroomPct)}</span>
+    </div>
+
+    <div class="acct-health">
+      ${renderHealth(h, a.availability)}
+      ${tierBadge(a.tier)}
+      ${renderCapabilityBadge(a)}
+      ${proxyBadge}
+      ${isActive ? '<span class="pill pill-active">当前</span>' : ''}
+      ${(displayConvCount > 0 || inFlight > 0) && (isIsolate || boundExplicitCount > 0)
+        ? `<span class="pill pill-conv-bound" title="当前路由到此账号的独立对话数">${inFlight > 0 ? '请求中 · ' : ''}${Math.max(1, displayConvCount)} 对话</span>`
+        : ''}
+    </div>
+
+    <div class="acct-bars">${rows || '<div class="qrow muted">尚无额度数据</div>'}</div>
+
+    ${needsReauth ? `
+      <div class="reauth-row">
+        <span class="reauth-text">授权已失效，需要重新登录</span>
+        <button class="btn-mini-primary" data-act="reauth" data-id="${esc(a.id)}" data-email="${esc(a.email)}">重新授权</button>
+      </div>
+    ` : ''}
+
+    ${(q.spark?.length >= 3 || bindingLabel || q.prediction) ? `
+      <div class="acct-trend">
+        ${renderSpark(q.spark, q.headroomPct, a.id)}
+        ${bindingLabel ? `<span class="tag">受限：${bindingLabel}</span>` : ''}
+        ${q.prediction ? `<span class="pred">约 ${fmtMinutes(q.prediction.minutesLeft)} 后见底</span>` : ''}
+      </div>
+    ` : ''}
+
+    ${(resetPills || updatedText) ? `
+      <div class="acct-meta-strip">
+        ${resetPills ? `
+          <div class="acct-resets" title="额度重置倒计时">
+            <svg class="reset-ico" viewBox="0 0 14 14" width="11" height="11" aria-hidden="true">
+              <circle cx="7" cy="7" r="5.3" fill="none" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M7 4v3.2l2.1 1.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            ${resetPills}
+          </div>
+        ` : '<span></span>'}
+        ${updatedText ? `<span class="acct-updated" title="上次刷新：${esc(updatedExact)}">${esc(updatedText)}</span>` : ''}
+      </div>
+    ` : ''}
+
+    ${proxySelectHtml}
+
+    <div class="acct-foot">
+      <span class="acct-source">${esc(srcText)}</span>
+      <span class="acct-actions">
+        ${CURRENT_CONV_ID && !needsReauth && !a.disabled ? `<button class="mini ${isBoundToCurrent ? 'is-pinned' : ''}" data-act="bind-current" data-id="${esc(a.id)}" title="${isBoundToCurrent ? '点击解除当前对话绑定' : '仅将当前对话绑定到此账号'}">${isBoundToCurrent ? '已绑本对话' : '本对话'}</button>` : ''}
+        ${isActive || needsReauth || a.disabled ? '' : `<button class="mini mini-accent" data-act="switch" data-id="${esc(a.id)}">切换</button>`}
+        <button class="mini mini-ico" data-act="refresh-one" data-id="${esc(a.id)}" title="单独刷新此账号" aria-label="刷新此账号">
+          <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+            <path d="M7 2.2a4.8 4.8 0 1 0 4.5 3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            <path d="M11.7 1.8v3.6H8.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button class="mini mini-ico ${a.pinned ? 'is-pinned' : ''}" data-act="${a.pinned ? 'unpin' : 'pin'}" data-id="${esc(a.id)}" title="${a.pinned ? '取消置顶' : '置顶'}" aria-label="置顶">
+          <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+            <path d="M8.8 2.2 11.8 5.2l-1.3.8-.5 2.4-2.5 2.5-1.5-1.5L3 12.2l2.8-3L4.3 7.7l2.5-2.5 2.4-.5.6-2.5Z" fill="${a.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button class="mini mini-ico" data-act="toggle-detail" data-id="${esc(a.id)}" title="${expanded ? '收起详情' : '详情与备注'}" aria-label="详情">
+          <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+            <path d="${expanded ? 'M3.5 8.5 7 5l3.5 3.5' : 'M3.5 5.5 7 9l3.5-3.5'}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button class="mini" data-act="${a.disabled ? 'enable' : 'disable'}" data-id="${esc(a.id)}">${a.disabled ? '启用' : '停用'}</button>
+        <button class="mini danger mini-ico" data-act="delete" data-id="${esc(a.id)}" title="删除账号" aria-label="删除">
+          <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+            <path d="M3 4h8M5.5 4V2.6h3V4M4.3 4l.5 7.4h4.4L9.7 4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </span>
+    </div>
+
+    <div class="acct-details-wrap collapse-wrap ${expanded ? 'is-open' : ''}" data-detail-for="${esc(a.id)}">
+      <div class="collapse-inner">
+        <div class="acct-details">${renderDetailsHtml(a)}</div>
+      </div>
+    </div>
+    ${err}
+  `;
+}
+
+function updateFilterCounts(accounts) {
+  const counts = {
+    all: accounts.length,
+    ready: accounts.filter((a) => !a.disabled && a.health?.severity <= 1).length,
+    pro: accounts.filter((a) => Boolean(a.quota?.modelCatalog?.capabilities?.neon)).length,
+    issue: accounts.filter((a) => a.disabled || (a.health?.severity ?? 0) >= 2 || Boolean(a.modelLimit)).length,
+  };
+  dom.filterBar.querySelectorAll('[data-count]').forEach((elCount) => {
+    const k = elCount.dataset.count;
+    if (k in counts) elCount.textContent = String(counts[k]);
+  });
+}
+
+function getVisibleAccounts(accounts) {
+  let list = [...accounts];
+
+  if (activeFilter === 'ready') {
+    list = list.filter((a) => !a.disabled && a.health?.severity <= 1);
+  } else if (activeFilter === 'pro') {
+    list = list.filter((a) => Boolean(a.quota?.modelCatalog?.capabilities?.neon));
+  } else if (activeFilter === 'issue') {
+    list = list.filter((a) => a.disabled || (a.health?.severity ?? 0) >= 2 || Boolean(a.modelLimit));
+  }
+
+  if (searchQuery) {
+    const q = searchQuery.toLowerCase();
+    list = list.filter((a) =>
+      String(a.email || '').toLowerCase().includes(q)
+      || String(a.note || '').toLowerCase().includes(q)
+      || String(a.tier || '').toLowerCase().includes(q)
+    );
+  }
+
+  const mode = SORT_MODES[sortIdx].id;
+  list.sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff) return pinDiff;
+    if (mode === 'headroom') {
+      return (b.quota?.headroomPct ?? -1) - (a.quota?.headroomPct ?? -1);
+    }
+    if (mode === 'recent') {
+      return String(b.lastUsedAt || '').localeCompare(String(a.lastUsedAt || ''));
+    }
+    return 0;
+  });
+
+  return list;
+}
+
+/** Keyed DOM reconciliation with GPU FLIP transitions and staggered entrances. */
+function renderAccounts(state) {
+  const allAccounts = state.accounts || [];
+  updateFilterCounts(allAccounts);
+
+  dom.searchWrap.classList.toggle('hidden', allAccounts.length < 3);
+  if (allAccounts.length < 3 && searchQuery) {
+    searchQuery = '';
+    dom.searchInput.value = '';
+  }
+
+  const visible = getVisibleAccounts(allAccounts);
+
+  if (!allAccounts.length) {
+    dom.accounts.innerHTML = `<div class="empty glass-surface">
+      还没有账号。<br>点下方「添加账号」通过浏览器授权或粘贴 Token 添加。
+    </div>`;
+    return;
+  }
+
+  if (!visible.length) {
+    dom.accounts.innerHTML = `<div class="empty glass-surface">
+      当前筛选条件下没有匹配的账号。
+    </div>`;
+    return;
+  }
+
+  dom.accounts.querySelectorAll('.empty').forEach((n) => n.remove());
+
+  const existingMap = new Map();
+  const prevTop = new Map();
+  for (const child of dom.accounts.children) {
+    const cid = child.dataset?.id;
+    if (cid) {
+      existingMap.set(cid, child);
+      if (!REDUCED_MOTION) prevTop.set(cid, child.getBoundingClientRect().top);
+    }
+  }
+
+  const keepIds = new Set(visible.map((a) => a.id));
+  for (const [id, node] of existingMap) {
+    if (!keepIds.has(id) && !node.classList.contains('is-exiting')) {
+      node.remove();
+      existingMap.delete(id);
+    }
+  }
+
+  const newlyMounted = [];
+  visible.forEach((a, index) => {
+    const isActive = a.isActive || (state.active?.email && a.email === state.active.email);
+    const needsReauth = Boolean(a.health?.needsReauth);
+    const isRefreshing = refreshingIds.has(a.id);
+
+    let card = existingMap.get(a.id);
+    if (!card) {
+      card = document.createElement('article');
+      card.dataset.id = a.id;
+      newlyMounted.push({ card, index });
+    }
+
+    card.className = [
+      'acct',
+      'glass-surface',
+      isActive ? 'is-active' : '',
+      a.disabled ? 'is-disabled' : '',
+      needsReauth ? 'needs-reauth' : '',
+      isRefreshing ? 'is-refreshing' : '',
+    ].filter(Boolean).join(' ');
+
+    const activeEl = document.activeElement;
+    const hasOpenDropdown = Boolean(activeSelect?.trigger && card.contains(activeSelect.trigger));
+    const isEditingThisNote = hasOpenDropdown
+      || (activeEl?.classList?.contains('note-input')
+      && activeEl.dataset?.id === a.id)
+      || (activeEl?.classList?.contains('acct-proxy-select')
+      && activeEl.dataset?.acctProxy === a.id);
+
+    if (!isEditingThisNote) {
+      const nextHtml = buildAccountInnerHtml(a, state);
+      if (card._lastHtml !== nextHtml) {
+        card.innerHTML = nextHtml;
+        card._lastHtml = nextHtml;
+      }
+    }
+
+    const currentAtIdx = dom.accounts.children[index];
+    if (currentAtIdx !== card) {
+      dom.accounts.insertBefore(card, currentAtIdx || null);
+    }
+  });
+
+  if (REDUCED_MOTION) return;
+
+  for (const { card, index } of newlyMounted) {
+    card.style.setProperty('--stagger', `${Math.min(index, 6) * 28}ms`);
+    card.classList.add('is-entering');
+    setTimeout(() => card.classList.remove('is-entering'), 480);
+  }
+
+  const moved = [];
+  for (const a of visible) {
+    const oldY = prevTop.get(a.id);
+    if (oldY === undefined) continue;
+    const card = dom.accounts.querySelector(`.acct[data-id="${CSS.escape(a.id)}"]`);
+    if (!card) continue;
+    const dy = oldY - card.getBoundingClientRect().top;
+    if (Math.abs(dy) >= 2) moved.push({ card, dy });
+  }
+  if (moved.length) {
+    for (const { card, dy } of moved) {
+      card.style.transition = 'none';
+      card.style.transform = `translate3d(0, ${dy}px, 0)`;
+    }
+    void dom.accounts.offsetHeight;
+    requestAnimationFrame(() => {
+      for (const { card } of moved) {
+        card.style.transition = '';
+        card.style.transform = '';
+      }
+    });
+  }
+}
+
+function renderConversations(state) {
+  const isIsolate = state.settings?.multiConversationMode !== 'shared';
+  const bindings = state.conversationBindings || {};
+  const boundCount = Object.keys(bindings).length;
+  const convs = state.conversations || [];
+  const accounts = (state.accounts || []).filter((a) => !a.disabled);
+
+  if (!isIsolate && !boundCount) {
+    dom.convBadge.textContent = '共享模式';
+  } else if (boundCount > 0) {
+    dom.convBadge.textContent = `${boundCount} 绑定`;
+  } else {
+    dom.convBadge.textContent = convs.length ? `${convs.length} 活跃 · 分流` : '自动分流';
+  }
+
+  if (CURRENT_CONV_ID) {
+    const curBoundId = bindings[CURRENT_CONV_ID] || null;
+    const curBoundEmail = curBoundId
+      ? (state.accounts || []).find((a) => a.id === curBoundId)?.email || curBoundId
+      : null;
+    dom.convCurrentBar.innerHTML = `
+      <span>当前会话 <code>${esc(CURRENT_CONV_ID.slice(0, 8))}</code> · ${curBoundEmail ? `锁定 <b>${esc(curBoundEmail)}</b>` : '自动独立分流'}</span>
+      ${curBoundId ? `<button class="mini" type="button" data-unbind-conv="${esc(CURRENT_CONV_ID)}">解除</button>` : ''}
+    `;
+    dom.convCurrentBar.classList.remove('hidden');
+  } else {
+    dom.convCurrentBar.classList.add('hidden');
+  }
+
+  // Skip rebuilding dropdown list while a dropdown trigger inside it is open or focused
+  if (activeSelect?.trigger && dom.convList.contains(activeSelect.trigger)) return;
+  if (document.activeElement && dom.convList.contains(document.activeElement)) return;
+
+  if (!convs.length) {
+    dom.convList.innerHTML = '<div class="muted" style="font-size:10.5px;">暂无运行中或最近对话；多开 Antigravity 对话时中继会自动分流。</div>';
+    return;
+  }
+
+  dom.convList.innerHTML = convs.map((c) => {
+    const selectedId = c.boundAccountId || '';
+    const selectedAcct = selectedId ? accounts.find((a) => a.id === selectedId) : null;
+    const selectedLabel = selectedAcct ? selectedAcct.email : '自动独立分配';
+    const meta = c.boundAccountId
+      ? `已锁定 · ${c.activeEmail || c.boundAccountId}`
+      : (c.activeEmail ? `自动路由 · ${c.activeEmail}` : `ID ${c.shortId}`);
+    return `
+      <div class="conv-row" data-conv-row="${esc(c.id)}">
+        <div class="conv-row-info">
+          <div class="conv-row-title-line">
+            <span class="conv-live-dot ${c.busy ? 'is-busy' : ''}"></span>
+            <span class="conv-row-title" title="${esc(c.title)}">${esc(c.title)}</span>
+          </div>
+          <span class="conv-row-meta" title="${esc(meta)}">${esc(meta)}</span>
+        </div>
+        ${renderGlassSelectTriggerHtml({
+          cls: 'conv-select',
+          attrs: `data-conv-id="${esc(c.id)}" aria-label="选择对话账号"`,
+          label: selectedLabel,
+          value: selectedId,
+          title: selectedLabel,
+        })}
+      </div>
+    `;
+  }).join('');
+}
+
+function renderRefreshState(state) {
+  const p = state.pollProgress;
+  if (p?.running) {
+    dom.refresh.classList.add('spin');
+    dom.refreshProgress.textContent = p.total ? `${p.completed}/${p.total}` : '…';
+    dom.refreshProgress.classList.remove('hidden');
+  } else if (!fastPollTimer) {
+    dom.refresh.classList.remove('spin');
+    dom.refreshProgress.classList.add('hidden');
+  }
+}
+
+function renderLog(events) {
+  if (!events.length) {
+    dom.logList.innerHTML = '<li class="muted">暂无事件</li>';
+    return;
+  }
+  dom.logList.innerHTML = events.map((e) => {
+    const detail = typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail);
+    return `<li><span class="ev-kind">${esc(e.kind)}</span>
+      <span class="ev-detail" title="${esc(detail)}">${esc(String(detail).slice(0, 140))}</span>
+      <span class="ev-time">${esc(fmtAgo(e.at))}</span></li>`;
+  }).join('');
+}
+
+function fmtBytes(n) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '';
+  const num = Number(n);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function fmtExpire(epochSec) {
+  if (!epochSec || !Number.isFinite(Number(epochSec))) return '';
+  const d = new Date(Number(epochSec) * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+}
+
+function showProxyMsg(text, kind = 'ok') {
+  if (!dom.proxyMsg) return;
+  if (!text) {
+    dom.proxyMsg.classList.add('hidden');
+    return;
+  }
+  dom.proxyMsg.textContent = text;
+  dom.proxyMsg.className = `msg ${kind}`;
+  dom.proxyMsg.classList.remove('hidden');
+}
+
+function renderProxyCard(state) {
+  if (!dom.proxyToggle) return;
+  const nodes = state.proxies || [];
+  const subs = state.proxySubscriptions || [];
+  const core = state.proxyCore || {};
+  const globalId = state.globalProxyId || null;
+  const gNode = globalId ? nodes.find((n) => n.id === globalId) : null;
+  const customAcctCount = (state.accounts || []).filter((a) => a.proxyMode === 'node').length;
+
+  if (gNode) {
+    dom.proxyBadge.textContent = `全局 · ${gNode.name}`;
+    dom.proxyBadge.className = 'pill pill-proxy-custom';
+  } else if (customAcctCount > 0) {
+    dom.proxyBadge.textContent = `${nodes.length} 节点 · 分账号`;
+    dom.proxyBadge.className = 'pill pill-proxy-custom';
+  } else if (nodes.length > 0) {
+    dom.proxyBadge.textContent = `${nodes.length} 节点 · 直连`;
+    dom.proxyBadge.className = 'pill pill-conv-count';
+  } else {
+    dom.proxyBadge.textContent = '直连';
+    dom.proxyBadge.className = 'pill pill-conv-count';
+  }
+
+  dom.proxyCoreDot.className = `proxy-core-dot ${core.running ? 'is-running' : (nodes.length && !core.installed ? 'is-warn' : '')}`;
+  if (!core.installed) {
+    dom.proxyCoreText.textContent = '未安装内置内核（支持自动下载 mihomo）';
+    dom.proxyCoreInstall.classList.remove('hidden');
+    dom.proxyCoreRestart.classList.add('hidden');
+  } else {
+    dom.proxyCoreInstall.classList.add('hidden');
+    dom.proxyCoreRestart.classList.remove('hidden');
+    dom.proxyCoreText.textContent = core.running
+      ? `mihomo ${core.version || ''} 运行中 (${core.listenerCount ?? 0} 端口)`
+      : `mihomo ${core.version || ''} 就绪（导入节点后按需拉起）`;
+  }
+  dom.proxyTestAll.disabled = !nodes.length;
+
+  if (activeSelect?.trigger !== dom.proxyGlobalSelect && document.activeElement !== dom.proxyGlobalSelect) {
+    const label = gNode ? `[${String(gNode.type || '').toUpperCase()}] ${gNode.name}` : '直连（跟随系统/外部代理）';
+    setGlassSelectTrigger(dom.proxyGlobalSelect, label, globalId || '');
+  }
+
+  if (subs.length) {
+    dom.proxySubList.innerHTML = subs.map((s) => {
+      const ui = s.userInfo || {};
+      const used = (ui.upload ?? 0) + (ui.download ?? 0);
+      const usageTxt = ui.total ? `${fmtBytes(used)} / ${fmtBytes(ui.total)}` : '';
+      const expTxt = ui.expire ? `到期 ${fmtExpire(ui.expire)}` : '';
+      const meta = [s.format?.toUpperCase(), `${s.nodeCount ?? 0} 节点`, usageTxt, expTxt].filter(Boolean).join(' · ');
+      return `
+        <div class="proxy-sub-row">
+          <div class="proxy-sub-info">
+            <span class="proxy-sub-name" title="${esc(s.url)}">${esc(s.name || '订阅')}</span>
+            <span class="proxy-sub-meta">${esc(s.lastError ? `失败: ${s.lastError}` : meta)}</span>
+          </div>
+          <div class="proxy-sub-actions">
+            <button class="mini" type="button" data-sub-act="refresh" data-sub-id="${esc(s.id)}">更新</button>
+            <button class="mini danger" type="button" data-sub-act="delete" data-sub-id="${esc(s.id)}">删</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  } else {
+    dom.proxySubList.innerHTML = '';
+  }
+
+  if (!nodes.length) {
+    dom.proxyNodeList.innerHTML = '<div class="muted" style="font-size:10.5px;">暂无内置代理节点；可上方导入 Clash 或 V2Ray 订阅链接。</div>';
+    return;
+  }
+
+  dom.proxyNodeList.innerHTML = nodes.map((n) => {
+    const isGlobal = globalId === n.id;
+    const ms = n.latencyMs;
+    const latCls = ms === null || ms === undefined
+      ? (n.lastError ? 'bad' : 'dim')
+      : (ms <= 450 ? 'ok' : (ms <= 1200 ? 'warn' : 'bad'));
+    const latTxt = ms !== null && ms !== undefined ? `${ms}ms` : (n.lastError ? '超时' : '—');
+    const subBits = [
+      `${n.server}:${n.port}`,
+      n.listenerPort ? `:${n.listenerPort}` : null,
+      n.exitIp ? `出口 ${n.exitIp}` : null,
+    ].filter(Boolean).join(' · ');
+
+    return `
+      <div class="proxy-node-row ${isGlobal ? 'is-global' : ''}">
+        <div class="proxy-node-info">
+          <div class="proxy-node-top">
+            <span class="proxy-proto">${esc(n.type)}</span>
+            <span class="proxy-node-name" title="${esc(n.name)}">${esc(n.name)}</span>
+          </div>
+          <span class="proxy-node-sub" title="${esc(n.lastError || subBits)}">${esc(subBits)}</span>
+        </div>
+        <div class="proxy-node-actions">
+          <span class="proxy-latency ${latCls}" title="${esc(n.lastError || '')}">${esc(latTxt)}</span>
+          <button class="mini" type="button" data-node-act="test" data-node-id="${esc(n.id)}">测速</button>
+          <button class="mini ${isGlobal ? 'is-pinned' : ''}" type="button" data-node-act="global" data-node-id="${esc(n.id)}">${isGlobal ? '取消全局' : '全局'}</button>
+          <button class="mini danger" type="button" data-node-act="delete" data-node-id="${esc(n.id)}">删</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function render(state) {
+  lastState = state;
+  if (state?.rev) lastRev = state.rev;
+  renderHeader(state);
+  renderRefreshState(state);
+
+  const s = state.settings || {};
+  dom.autoSwitch.checked = Boolean(s.autoSwitch);
+  dom.multiConv.checked = s.multiConversationMode !== 'shared';
+  if (document.activeElement !== dom.threshold) {
+    dom.threshold.value = String(s.thresholdPct ?? 8);
+  }
+  dom.thresholdOut.textContent = `${s.thresholdPct ?? 8}%`;
+  if (document.activeElement !== dom.pollSec) dom.pollSec.value = String(s.pollSec ?? 60);
+  if (document.activeElement !== dom.cooldownSec) dom.cooldownSec.value = String(s.cooldownSec ?? 120);
+
+  renderConversations(state);
+  renderProxyCard(state);
+  renderAccounts(state);
+  renderLog(state.events || []);
+  moveFilterIndicator();
+}
+
+// -------------------------------------------------------------------- load
+
+async function load({ silent = false, slim = false, sinceRev = null } = {}) {
+  const gen = ++reqGen;
+  try {
+    const qs = [];
+    if (slim) qs.push('slim=1');
+    if (sinceRev !== null && sinceRev !== undefined) qs.push(`sinceRev=${encodeURIComponent(sinceRev)}`);
+    const path = qs.length ? `/api/state?${qs.join('&')}` : '/api/state';
+    const state = await api(path);
+    if (gen !== reqGen) return;
+    if (state.ok && state.unchanged) {
+      if (state.rev) lastRev = state.rev;
+      return state;
+    }
+    if (state.ok) render(state);
+    else if (!silent) toast(state.error || '状态读取失败', 'error');
+    return state;
+  } catch (e) {
+    if (!silent) toast(`连接后端失败：${e.message}`, 'error');
+    return null;
+  }
+}
+
+function schedulePoll() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (!fastPollTimer && !document.hidden) {
+      load({ silent: true, slim: true, sinceRev: lastRev });
+    }
+  }, 15000);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !fastPollTimer) {
+    load({ silent: true, slim: false });
+  }
+});
+
+function stopFastPoll() {
+  if (fastPollTimer) {
+    clearInterval(fastPollTimer);
+    fastPollTimer = null;
+  }
+}
+
+function startFastPoll() {
+  stopFastPoll();
+  let ticks = 0;
+  fastPollTimer = setInterval(async () => {
+    ticks++;
+    const st = await load({ silent: true, slim: true });
+    if ((st && !st.pollProgress?.running) || ticks > 60) {
+      stopFastPoll();
+      await load({ silent: true, slim: false });
+      toast('全部账号额度与权限已刷新', 'ok');
+    }
+  }, 320);
+}
+
+// ----------------------------------------------------------------- actions
+
+dom.refresh.addEventListener('click', async () => {
+  if (fastPollTimer) return;
+  dom.refresh.classList.add('spin');
+  const r = await api('/api/refresh', { force: true, forceCatalog: true, async: true });
+  if (r.ok) {
+    startFastPoll();
+  } else {
+    dom.refresh.classList.remove('spin');
+    toast(r.error || '刷新启动失败', 'error');
+  }
+});
+
+dom.autoSwitch.addEventListener('change', async () => {
+  const on = dom.autoSwitch.checked;
+  const r = await api('/api/settings', { autoSwitch: on });
+  if (r.ok && r.state) render(r.state);
+  if (!r.ok) toast(r.error || '保存失败', 'error');
+  else toast(on ? '自动切换已开启' : '自动切换已关闭', 'ok');
+});
+
+dom.multiConv.addEventListener('change', async () => {
+  const isolate = dom.multiConv.checked;
+  const mode = isolate ? 'isolate' : 'shared';
+  const r = await api('/api/settings', { multiConversationMode: mode });
+  if (r.ok && r.state) render(r.state);
+  if (!r.ok) toast(r.error || '保存失败', 'error');
+  else toast(isolate ? '已开启多对话独立账号分流' : '已切回全局共享账号模式', 'ok');
+});
+
+dom.convToggle.addEventListener('click', () => {
+  const open = dom.convBodyWrap.classList.toggle('is-open');
+  dom.convToggle.setAttribute('aria-expanded', String(open));
+  dom.convToggle.classList.toggle('open', open);
+});
+
+dom.convList.addEventListener('click', (ev) => {
+  const trigger = ev.target.closest('button.conv-select[data-conv-id]');
+  if (!trigger) return;
+  const conversationId = trigger.dataset.convId;
+  const currentId = trigger.dataset.value || '';
+  const accounts = (lastState?.accounts || []).filter((a) => !a.disabled);
+  const options = [
+    { value: '', label: '自动独立分配' },
+    ...accounts.map((a) => ({ value: a.id, label: a.email })),
+  ];
+  openGlassSelect(trigger, {
+    options,
+    value: currentId,
+    onSelect: async (opt) => {
+      const accountId = opt.value || null;
+      const row = trigger.closest('.conv-row');
+      setGlassSelectTrigger(trigger, opt.label, opt.value);
+      trigger.disabled = true;
+      const r = await api('/api/conversation/bind', { conversationId, accountId });
+      trigger.disabled = false;
+      if (r.ok) {
+        reqGen++;
+        if (r.state) render(r.state);
+        const updatedRow = dom.convList.querySelector(`.conv-row[data-conv-row="${CSS.escape(conversationId)}"]`) || row;
+        updatedRow?.classList.add('is-bound-flash');
+        toast(accountId ? `对话已绑定到 ${r.email || '指定账号'}` : '已恢复该对话自动分流', 'ok');
+      } else {
+        toast(r.error || '绑定失败', 'error');
+        if (lastState) renderConversations(lastState);
+      }
+    },
+  });
+});
+
+dom.convCurrentBar.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-unbind-conv]');
+  if (!btn) return;
+  const conversationId = btn.dataset.unbindConv;
+  const r = await api('/api/conversation/bind', { conversationId, accountId: null });
+  if (r.ok && r.state) {
+    reqGen++;
+    render(r.state);
+    toast('已解除当前对话绑定', 'ok');
+  } else if (!r.ok) {
+    toast(r.error || '解绑失败', 'error');
+  }
+});
+
+// Built-in proxy manager actions
+dom.proxyToggle?.addEventListener('click', () => {
+  const open = dom.proxyBodyWrap.classList.toggle('is-open');
+  dom.proxyToggle.setAttribute('aria-expanded', String(open));
+  dom.proxyToggle.classList.toggle('open', open);
+});
+
+dom.proxyGlobalSelect?.addEventListener('click', () => {
+  const nodes = lastState?.proxies || [];
+  const currentId = lastState?.globalProxyId || '';
+  const options = [
+    { value: '', label: '直连（跟随系统/外部代理）' },
+    ...nodes.map((n) => ({
+      value: n.id,
+      badge: String(n.type || '').toUpperCase(),
+      label: n.name,
+      meta: n.latencyMs !== null && n.latencyMs !== undefined ? `${n.latencyMs}ms` : '',
+    })),
+  ];
+  openGlassSelect(dom.proxyGlobalSelect, {
+    options,
+    value: currentId,
+    onSelect: async (opt) => {
+      const proxyId = opt.value || null;
+      setGlassSelectTrigger(dom.proxyGlobalSelect, proxyId ? `[${opt.badge}] ${opt.label}` : opt.label, opt.value);
+      dom.proxyGlobalSelect.disabled = true;
+      const r = await api('/api/proxies/global', { proxyId });
+      dom.proxyGlobalSelect.disabled = false;
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast(proxyId ? '已设置全局代理节点' : '已切回直连模式', 'ok');
+      } else {
+        toast(r.error || '全局代理设置失败', 'error');
+        if (lastState) renderProxyCard(lastState);
+      }
+    },
+  });
+});
+
+dom.proxyImportFormat?.addEventListener('click', () => {
+  const cur = dom.proxyImportFormat.dataset.value || 'auto';
+  openGlassSelect(dom.proxyImportFormat, {
+    options: [
+      { value: 'auto', label: '自动识别' },
+      { value: 'clash', label: 'Clash YAML' },
+      { value: 'v2ray', label: 'V2Ray URI' },
+    ],
+    value: cur,
+    onSelect: (opt) => {
+      const shortMap = { auto: '自动', clash: 'Clash', v2ray: 'V2Ray' };
+      setGlassSelectTrigger(dom.proxyImportFormat, shortMap[opt.value] || opt.label, opt.value);
+    },
+  });
+});
+
+dom.proxyCoreInstall?.addEventListener('click', async () => {
+  dom.proxyCoreInstall.disabled = true;
+  dom.proxyCoreInstall.textContent = '下载中…';
+  showProxyMsg('正在下载 mihomo 内核（首次约 20MB）…', 'ok');
+  try {
+    const r = await api('/api/proxies/core/install', {});
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      showProxyMsg(`已安装内置内核 ${r.version || ''}`, 'ok');
+      toast(`mihomo ${r.version || ''} 安装完成`, 'ok');
+    } else {
+      showProxyMsg(r.error || '内核下载失败', 'error');
+      toast(r.error || '内核下载失败', 'error');
+    }
+  } finally {
+    dom.proxyCoreInstall.disabled = false;
+    dom.proxyCoreInstall.textContent = '下载内核';
+  }
+});
+
+dom.proxyCoreRestart?.addEventListener('click', async () => {
+  dom.proxyCoreRestart.disabled = true;
+  try {
+    const r = await api('/api/proxies/core/restart', {});
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      toast('内置代理内核已重载', 'ok');
+    } else {
+      toast(r.error || '重载失败', 'error');
+    }
+  } finally {
+    dom.proxyCoreRestart.disabled = false;
+  }
+});
+
+dom.proxyTestAll?.addEventListener('click', async () => {
+  dom.proxyTestAll.disabled = true;
+  dom.proxyTestAll.textContent = '测速中…';
+  try {
+    const r = await api('/api/proxies/test', { checkIp: false });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      const okCnt = (r.results || []).filter((x) => x.ok).length;
+      toast(`测速完成：${okCnt}/${(r.results || []).length} 个节点可用`, 'ok');
+    } else {
+      toast(r.error || '测速失败', 'error');
+    }
+  } finally {
+    dom.proxyTestAll.disabled = false;
+    dom.proxyTestAll.textContent = '全测';
+  }
+});
+
+dom.proxyImportUrlBtn?.addEventListener('click', async () => {
+  const url = dom.proxySubUrl.value.trim();
+  if (!url) {
+    showProxyMsg('请输入 Clash 或 V2Ray 订阅链接', 'error');
+    return;
+  }
+  dom.proxyImportUrlBtn.disabled = true;
+  dom.proxyImportUrlBtn.textContent = '导入中…';
+  showProxyMsg('正在拉取订阅并同步内置代理内核…', 'ok');
+  try {
+    const r = await api('/api/proxies/import', {
+      url,
+      format: dom.proxyImportFormat.dataset.value || 'auto',
+      autoInstallCore: true,
+    });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      dom.proxySubUrl.value = '';
+      showProxyMsg(`已导入 (${r.format})：新增 ${r.added}，更新 ${r.updated}，共 ${r.total} 个节点`, 'ok');
+      toast(`订阅导入完成：共 ${r.total} 个节点`, 'ok');
+    } else {
+      showProxyMsg(r.error || '订阅导入失败', 'error');
+      toast(r.error || '订阅导入失败', 'error');
+    }
+  } finally {
+    dom.proxyImportUrlBtn.disabled = false;
+    dom.proxyImportUrlBtn.textContent = '导入';
+  }
+});
+
+dom.proxyImportTextBtn?.addEventListener('click', async () => {
+  const text = dom.proxyRawInput.value.trim();
+  if (!text) {
+    showProxyMsg('请粘贴 Clash YAML 或 V2Ray 节点链接', 'error');
+    return;
+  }
+  dom.proxyImportTextBtn.disabled = true;
+  dom.proxyImportTextBtn.textContent = '解析中…';
+  try {
+    const r = await api('/api/proxies/import', {
+      text,
+      format: dom.proxyImportFormat.dataset.value || 'auto',
+      autoInstallCore: true,
+    });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      dom.proxyRawInput.value = '';
+      showProxyMsg(`已解析 (${r.format})：新增 ${r.added}，更新 ${r.updated}，共 ${r.total} 个节点`, 'ok');
+      toast(`节点导入完成：+${r.added} / 更新 ${r.updated}`, 'ok');
+    } else {
+      showProxyMsg(r.error || '节点解析失败', 'error');
+      toast(r.error || '节点解析失败', 'error');
+    }
+  } finally {
+    dom.proxyImportTextBtn.disabled = false;
+    dom.proxyImportTextBtn.textContent = '解析并导入';
+  }
+});
+
+dom.proxySubList?.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-sub-act]');
+  if (!btn) return;
+  const id = btn.dataset.subId;
+  const act = btn.dataset.subAct;
+  btn.disabled = true;
+  try {
+    if (act === 'refresh') {
+      const r = await api('/api/proxies/refresh-sub', { id });
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast(`订阅已更新：共 ${r.total} 个节点`, 'ok');
+      } else {
+        toast(r.error || '订阅更新失败', 'error');
+      }
+    } else if (act === 'delete') {
+      const r = await api('/api/proxies/delete-sub', { id, deleteNodes: true });
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast('已移除订阅及关联节点', 'ok');
+      } else {
+        toast(r.error || '移除失败', 'error');
+      }
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+dom.proxyNodeList?.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-node-act]');
+  if (!btn) return;
+  const id = btn.dataset.nodeId;
+  const act = btn.dataset.nodeAct;
+  btn.disabled = true;
+  try {
+    if (act === 'test') {
+      const r = await api('/api/proxies/test', { id, checkIp: true });
+      if (r.state) {
+        reqGen++;
+        render(r.state);
+      }
+      if (r.ok) {
+        toast(`延迟 ${r.latencyMs}ms${r.exitIp ? ` · 出口 ${r.exitIp}` : ''}`, 'ok');
+      } else {
+        toast(r.error || '节点测速失败', 'error');
+      }
+    } else if (act === 'global') {
+      const isCurGlobal = lastState?.globalProxyId === id;
+      const r = await api('/api/proxies/global', { proxyId: isCurGlobal ? null : id });
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast(isCurGlobal ? '已取消全局代理' : '已设为全局代理', 'ok');
+      } else {
+        toast(r.error || '设置失败', 'error');
+      }
+    } else if (act === 'delete') {
+      const r = await api('/api/proxies/delete', { id });
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast('已删除代理节点', 'ok');
+      } else {
+        toast(r.error || '删除失败', 'error');
+      }
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+dom.accounts.addEventListener('click', (ev) => {
+  const trigger = ev.target.closest('button.acct-proxy-select[data-acct-proxy]');
+  if (!trigger) return;
+  const id = trigger.dataset.acctProxy;
+  const curVal = trigger.dataset.value || 'inherit';
+  const nodes = lastState?.proxies || [];
+  const globalNode = lastState?.globalProxyId ? nodes.find((p) => p.id === lastState.globalProxyId) : null;
+  const options = [
+    { value: 'inherit', label: `跟随全局 (${globalNode ? globalNode.name : '直连'})` },
+    { value: 'direct', label: '仅此账号直连' },
+    ...nodes.map((p) => ({
+      value: `node:${p.id}`,
+      badge: String(p.type || '').toUpperCase(),
+      label: p.name,
+      meta: p.latencyMs !== null && p.latencyMs !== undefined ? `${p.latencyMs}ms` : '',
+    })),
+  ];
+  openGlassSelect(trigger, {
+    options,
+    value: curVal,
+    onSelect: async (opt) => {
+      let proxyMode = 'inherit';
+      let proxyId = null;
+      if (opt.value === 'direct') {
+        proxyMode = 'direct';
+      } else if (opt.value.startsWith('node:')) {
+        proxyMode = 'node';
+        proxyId = opt.value.slice(5);
+      }
+      setGlassSelectTrigger(trigger, proxyMode === 'node' ? `[${opt.badge}] ${opt.label}` : opt.label, opt.value);
+      trigger.disabled = true;
+      const r = await api('/api/account/proxy', { id, proxyMode, proxyId });
+      trigger.disabled = false;
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast(proxyMode === 'node' ? '已为该账号分配独立代理' : (proxyMode === 'direct' ? '该账号已设为直连' : '已恢复跟随全局代理'), 'ok');
+      } else {
+        toast(r.error || '代理设置失败', 'error');
+        if (lastState) renderAccounts(lastState);
+      }
+    },
+  });
+});
+
+dom.threshold.addEventListener('input', () => {
+  dom.thresholdOut.textContent = `${dom.threshold.value}%`;
+});
+
+dom.threshold.addEventListener('change', async () => {
+  const r = await api('/api/settings', { thresholdPct: Number(dom.threshold.value) });
+  if (r.ok && r.state) render(r.state);
+  else if (!r.ok) toast(r.error || '保存失败', 'error');
+});
+
+dom.saveAdvSettings.addEventListener('click', async () => {
+  const pollSec = Math.max(15, Math.min(600, Number(dom.pollSec.value || 60)));
+  const cooldownSec = Math.max(10, Math.min(1800, Number(dom.cooldownSec.value || 120)));
+  const r = await api('/api/settings', { pollSec, cooldownSec });
+  if (r.ok) {
+    if (r.state) render(r.state);
+    toast('轮询与冷却策略已保存', 'ok');
+  } else {
+    toast(r.error || '保存失败', 'error');
+  }
+});
+
+// Filter / sort / search
+dom.filterBar.addEventListener('click', (ev) => {
+  const chip = ev.target.closest('button[data-filter]');
+  if (!chip) return;
+  activeFilter = chip.dataset.filter;
+  dom.filterBar.querySelectorAll('.chip').forEach((c) => {
+    const on = c === chip;
+    c.classList.toggle('is-active', on);
+    c.setAttribute('aria-selected', String(on));
+  });
+  moveFilterIndicator();
+  if (lastState) renderAccounts(lastState);
+});
+
+if (window.ResizeObserver && dom.filterBar) {
+  new ResizeObserver(() => moveFilterIndicator()).observe(dom.filterBar);
+}
+
+dom.sortBtn.addEventListener('click', () => {
+  sortIdx = (sortIdx + 1) % SORT_MODES.length;
+  dom.sortLabel.textContent = SORT_MODES[sortIdx].label;
+  if (lastState) renderAccounts(lastState);
+});
+
+dom.searchInput.addEventListener('input', () => {
+  searchQuery = dom.searchInput.value.trim();
+  if (lastState) renderAccounts(lastState);
+});
+
+// Account card actions with optimistic UI
+dom.accounts.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-act]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const act = btn.dataset.act;
+
+  if (act === 'toggle-detail') {
+    const willOpen = !expandedIds.has(id);
+    if (willOpen) expandedIds.add(id);
+    else expandedIds.delete(id);
+    const cardEl = btn.closest('.acct');
+    const wrap = cardEl?.querySelector(`.acct-details-wrap[data-detail-for="${CSS.escape(id)}"]`);
+    if (wrap) {
+      wrap.classList.toggle('is-open', willOpen);
+      const path = btn.querySelector('path');
+      if (path) path.setAttribute('d', willOpen ? 'M3.5 8.5 7 5l3.5 3.5' : 'M3.5 5.5 7 9l3.5-3.5');
+      btn.title = willOpen ? '收起详情' : '详情与备注';
+      cardEl._lastHtml = cardEl.innerHTML;
+    } else if (lastState) {
+      renderAccounts(lastState);
+    }
+    return;
+  }
+
+  if (act === 'bind-current' && CURRENT_CONV_ID) {
+    const already = lastState?.conversationBindings?.[CURRENT_CONV_ID] === id;
+    const nextAccId = already ? null : id;
+    const r = await api('/api/conversation/bind', { conversationId: CURRENT_CONV_ID, accountId: nextAccId });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      toast(nextAccId ? `本对话已锁定到 ${r.email || '此账号'}` : '已取消本对话账号锁定', 'ok');
+    } else if (!r.ok) {
+      toast(r.error || '操作失败', 'error');
+    }
+    return;
+  }
+
+  if (act === 'refresh-one') {
+    if (refreshingIds.has(id)) return;
+    refreshingIds.add(id);
+    if (lastState) renderAccounts(lastState);
+    try {
+      const r = await api('/api/refresh', { id, force: true, forceCatalog: true });
+      refreshingIds.delete(id);
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast('账号额度与权限已刷新', 'ok', 2200);
+      } else {
+        if (lastState) renderAccounts(lastState);
+        toast(r.error || '刷新失败', 'error');
+      }
+    } catch (e) {
+      refreshingIds.delete(id);
+      if (lastState) renderAccounts(lastState);
+      toast(e.message, 'error');
+    }
+    return;
+  }
+
+  if (act === 'switch') {
+    const snapshot = lastState ? JSON.parse(JSON.stringify(lastState)) : null;
+    const isHot = Boolean(lastState?.relay?.active);
+    const targetAcct = lastState?.accounts?.find((a) => a.id === id);
+
+    // Optimistic UI for instant hot switching
+    if (isHot && targetAcct && lastState) {
+      lastState.accounts.forEach((a) => { a.isActive = a.id === id; });
+      lastState.active = { email: targetAcct.email, source: 'relay', inPool: true, id };
+      render(lastState);
+      pulseActiveSwitch(id);
+    } else {
+      btn.disabled = true;
+      btn.textContent = '切换中…';
+    }
+
+    const r = await api('/api/switch', { id });
+    if (r.ok) {
+      reqGen++;
+      if (r.state) render(r.state);
+      else await load({ silent: true });
+      pulseActiveSwitch(id);
+      const mode = r.mode === 'hot' ? '热切换' : '已重启切换';
+      toast(`已切到 ${r.result?.email || targetAcct?.email || ''}（${mode}）`, 'ok');
+    } else {
+      if (snapshot) render(snapshot);
+      toast(`切换失败：${r.result?.error || r.error || '未知错误'}`, 'error', 5500);
+    }
+    return;
+  }
+
+  if (act === 'reauth') {
+    const email = btn.dataset.email || '';
+    openPanel(dom.addPanel);
+    beginOAuth({ reauthFor: email });
+    return;
+  }
+
+  if (act === 'save-note') {
+    const card = btn.closest('.acct');
+    const noteInput = card?.querySelector('.note-input');
+    const note = noteInput ? noteInput.value.trim() : '';
+    const acct = lastState?.accounts?.find((a) => a.id === id);
+    if (acct) { acct.note = note || null; renderAccounts(lastState); }
+    const r = await api('/api/account', { id, action: 'rename', note });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      toast('备注已更新', 'ok', 2000);
+    } else if (!r.ok) {
+      toast(r.error || '备注保存失败', 'error');
+    }
+    return;
+  }
+
+  if (act === 'pin' || act === 'unpin' || act === 'enable' || act === 'disable') {
+    const snapshot = lastState ? JSON.parse(JSON.stringify(lastState)) : null;
+    const acct = lastState?.accounts?.find((a) => a.id === id);
+    if (acct) {
+      if (act === 'pin' || act === 'unpin') acct.pinned = act === 'pin';
+      else acct.disabled = act === 'disable';
+      render(lastState);
+    }
+    const r = await api('/api/account', { id, action: act });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+    } else if (!r.ok) {
+      if (snapshot) render(snapshot);
+      toast(r.error || '操作失败', 'error');
+    }
+    return;
+  }
+
+  if (act === 'delete') {
+    const acct = (lastState?.accounts || []).find((x) => x.id === id);
+    const ok = await confirmInline({
+      title: '删除账号',
+      body: `${acct?.email || '这个账号'} 将从账号池移除。\n不会退出 Antigravity 当前登录，移除后可在 60 秒内撤销。`,
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!ok) return;
+
+    const cardEl = dom.accounts.querySelector(`.acct[data-id="${CSS.escape(id)}"]`);
+    if (cardEl) cardEl.classList.add('is-exiting');
+
+    const snapshot = lastState ? JSON.parse(JSON.stringify(lastState)) : null;
+    if (lastState) {
+      lastState.accounts = lastState.accounts.filter((a) => a.id !== id);
+    }
+
+    setTimeout(async () => {
+      const r = await api('/api/account', { id, action: 'delete' });
+      if (r.ok) {
+        reqGen++;
+        if (r.state) render(r.state);
+        toast(`已移除 ${acct?.email || '账号'}`, 'ok', 6000, r.undoToken ? {
+          label: '撤销',
+          onClick: async () => {
+            const rr = await api('/api/account', { action: 'restore', undoToken: r.undoToken });
+            if (rr.ok && rr.state) {
+              reqGen++;
+              render(rr.state);
+              toast(`已恢复 ${rr.email}`, 'ok');
+            } else {
+              toast(rr.error || '撤销失败', 'error');
+            }
+          },
+        } : null);
+      } else {
+        if (snapshot) render(snapshot);
+        toast(r.error || '删除失败', 'error');
+      }
+    }, 150);
+  }
+});
+
+// Enter key saves note inside card
+dom.accounts.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && ev.target.classList?.contains('note-input')) {
+    ev.preventDefault();
+    const id = ev.target.dataset.id;
+    const btn = dom.accounts.querySelector(`button[data-act="save-note"][data-id="${CSS.escape(id)}"]`);
+    btn?.click();
+  }
+});
+
+function confirmInline({ title, body, confirmLabel = '确定', danger = false }) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'dialog-overlay';
+    overlay.innerHTML = `
+      <div class="dialog glass-surface glass-modal" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+        <h3 id="dlg-title">${esc(title)}</h3>
+        <p>${esc(body).replace(/\n/g, '<br>')}</p>
+        <div class="dialog-actions">
+          <button class="btn" data-dlg="cancel">取消</button>
+          <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-dlg="ok">${esc(confirmLabel)}</button>
+        </div>
+      </div>`;
+
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey, true);
+      if (REDUCED_MOTION) {
+        overlay.remove();
+        resolve(value);
+      } else {
+        overlay.classList.add('is-closing');
+        setTimeout(() => {
+          overlay.remove();
+          resolve(value);
+        }, 170);
+      }
+    };
+
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      else if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    }
+
+    overlay.addEventListener('click', (e) => {
+      const act = e.target.closest('[data-dlg]')?.dataset.dlg;
+      if (act === 'ok') finish(true);
+      else if (act === 'cancel' || e.target === overlay) finish(false);
+    });
+
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    overlay.querySelector('[data-dlg="ok"]').focus();
+  });
+}
+
+// ---------------------------------------------------------------- add & oauth
+
+dom.addBtn.addEventListener('click', () => {
+  const opening = dom.addPanel.classList.contains('hidden');
+  if (opening) {
+    openPanel(dom.addPanel);
+    dom.oauthStart.focus();
+  } else {
+    closePanel(dom.addPanel);
+    stopOAuthPoll();
+  }
+});
+
+dom.addClose.addEventListener('click', () => {
+  closePanel(dom.addPanel);
+  stopOAuthPoll();
+  dom.addMsg.classList.add('hidden');
+});
+
+let oauthFlowId = null;
+let oauthTimer = null;
+let lastOAuthUrl = null;
+
+function stopOAuthPoll() {
+  if (oauthTimer) { clearInterval(oauthTimer); oauthTimer = null; }
+}
+
+function showOAuthProgress(on, text = null, account = null) {
+  dom.oauthProgress.classList.toggle('hidden', !on);
+  dom.oauthStart.classList.toggle('hidden', on);
+  if (text) dom.oauthStatus.textContent = text;
+  if (account !== null) dom.oauthAccount.textContent = account;
+}
+
+async function beginOAuth({ reauthFor = null } = {}) {
+  dom.oauthStart.disabled = true;
+  lastOAuthUrl = null;
+  showOAuthProgress(true, '正在打开浏览器…', reauthFor || '');
+
+  const r = reauthFor
+    ? await api('/api/oauth/reauth', { email: reauthFor })
+    : await api('/api/oauth/start', {});
+
+  dom.oauthStart.disabled = false;
+
+  if (!r.ok) {
+    showOAuthProgress(false);
+    toast(r.error || '无法启动授权', 'error', 6000);
+    return;
+  }
+
+  oauthFlowId = r.flowId;
+  lastOAuthUrl = r.authUrl || null;
+  showOAuthProgress(true, '等待浏览器授权…', reauthFor ? `重新授权 ${reauthFor}` : '');
+  if (r.browserError) toast(r.browserError || '未能自动打开浏览器，请复制链接打开', 'error', 6000);
+
+  pollOAuth();
+  stopOAuthPoll();
+  oauthTimer = setInterval(pollOAuth, 1500);
+}
+
+async function pollOAuth() {
+  if (!oauthFlowId) return;
+  let r;
+  try {
+    r = await api('/api/oauth/poll', { flowId: oauthFlowId });
+  } catch {
+    return;
+  }
+  if (!r.ok) {
+    stopOAuthPoll();
+    showOAuthProgress(false);
+    toast(r.error || '授权状态读取失败', 'error');
+    return;
+  }
+
+  if (r.authUrl) lastOAuthUrl = r.authUrl;
+  if (r.email) dom.oauthAccount.textContent = r.email;
+
+  if (r.status === 'done') {
+    stopOAuthPoll();
+    oauthFlowId = null;
+    showOAuthProgress(false);
+    closePanel(dom.addPanel);
+    if (r.state) {
+      reqGen++;
+      render(r.state);
+    }
+    toast(`已添加 ${r.email}`, 'ok');
+    setTimeout(() => load({ silent: true, slim: true }), 1800);
+    return;
+  }
+
+  if (r.status === 'pending' || r.status === 'exchanging') {
+    dom.oauthStatus.textContent = r.status === 'exchanging' ? '正在换取凭据…' : '等待浏览器授权…';
+    return;
+  }
+
+  stopOAuthPoll();
+  oauthFlowId = null;
+  showOAuthProgress(false);
+  toast(r.error || (r.status === 'cancelled' ? '已取消' : '授权失败'), 'error', 6000);
+}
+
+dom.oauthStart.addEventListener('click', () => beginOAuth());
+dom.oauthCopy.addEventListener('click', async () => {
+  if (!lastOAuthUrl) {
+    toast('暂无可复制的授权链接', 'error');
+    return;
+  }
+  try {
+    await navigator.clipboard?.writeText(lastOAuthUrl);
+    toast('已复制 OAuth 授权链接到剪贴板', 'ok');
+  } catch {
+    prompt('请复制下方链接在浏览器打开：', lastOAuthUrl);
+  }
+});
+dom.oauthReopen.addEventListener('click', async () => {
+  if (!oauthFlowId) return;
+  const r = await api('/api/oauth/reopen', { flowId: oauthFlowId });
+  if (r.authUrl) lastOAuthUrl = r.authUrl;
+  if (!r.ok) toast(r.error || '无法重新打开', 'error');
+});
+dom.oauthCancel.addEventListener('click', async () => {
+  if (oauthFlowId) await api('/api/oauth/cancel', { flowId: oauthFlowId });
+  stopOAuthPoll();
+  oauthFlowId = null;
+  showOAuthProgress(false);
+  closePanel(dom.addPanel);
+});
+
+dom.addSubmit.addEventListener('click', async () => {
+  const token = dom.tokenInput.value.trim();
+  if (!token) {
+    dom.addMsg.textContent = '请粘贴 refresh token 或 JSON';
+    dom.addMsg.className = 'msg error';
+    dom.addMsg.classList.remove('hidden');
+    return;
+  }
+  dom.addSubmit.disabled = true;
+  setBtnLabel(dom.addSubmit, '验证中…');
+  try {
+    const r = await api('/api/add-token', { token });
+    if (r.ok) {
+      reqGen++;
+      if (r.state) render(r.state);
+      const summary = r.added + r.updated > 1
+        ? `成功导入 ${r.added + r.updated} 个账号${r.failed ? `（失败 ${r.failed}）` : ''}`
+        : `已添加 ${r.email}`;
+      dom.addMsg.textContent = summary;
+      dom.addMsg.className = 'msg ok';
+      dom.addMsg.classList.remove('hidden');
+      dom.tokenInput.value = '';
+      toast(summary, 'ok');
+      setTimeout(() => load({ silent: true, slim: true }), 1800);
+    } else {
+      dom.addMsg.textContent = r.error || '添加失败';
+      dom.addMsg.className = 'msg error';
+      dom.addMsg.classList.remove('hidden');
+    }
+  } finally {
+    dom.addSubmit.disabled = false;
+    setBtnLabel(dom.addSubmit, '验证并添加');
+  }
+});
+
+// ------------------------------------------------------------ diagnostics
+
+dom.diagBtn.addEventListener('click', async () => {
+  openPanel(dom.diagOverlay);
+  dom.diagBody.innerHTML = '<div class="muted">正在收集诊断数据…</div>';
+  const r = await api('/api/diagnostics');
+  if (!r.ok) {
+    dom.diagBody.innerHTML = `<div class="msg error">${esc(r.error || '诊断读取失败')}</div>`;
+    return;
+  }
+  const cache = r.dpapiCache || {};
+  const rh = r.relayHealth || {};
+  const envDesc = r.env?.isRemoteSsh
+    ? `SSH 远程 (${r.env.hostname || r.env.platform})`
+    : `本地 (${r.env?.platform || 'win32'})`;
+  const rows = [
+    ['运行环境', envDesc],
+    ['账号数量', `${r.poolCount ?? 0}`],
+    ['多对话路由', `${r.multiConversationMode === 'shared' ? '全局共享' : '独立分流'}（绑定 ${r.bindingsCount ?? 0} 个）`],
+    ['中继状态', r.relay?.active ? `热切换在线 :${r.relay.port}` : (r.relay?.listening ? '就绪未接入' : '未启用')],
+    ['中继转发数', `${rh.stats?.requests ?? 0} 次（切号 ${rh.stats?.switched ?? 0}）`],
+    ['密钥缓存', `${cache.size ?? 0} 项 · 命中 ${cache.hits ?? 0} / 穿透 ${cache.misses ?? 0}`],
+    ['本机凭据登录', r.backend?.credential?.email || '未读取'],
+    ['内置代理引擎', r.proxy?.core?.running ? `mihomo ${r.proxy.core.version || ''} :${r.proxy.core.ctrlPort} (${r.proxy.nodeCount} 节点)` : (r.proxy?.core?.installed ? `已安装 (${r.proxy.nodeCount} 节点)` : '未安装')],
+    ['全局 / 独立代理', `${r.proxy?.globalProxyName || '直连'} · 独立覆盖 ${r.proxy?.accountOverrides ?? 0} 个`],
+    ['Sidecar 启动', fmtAgo(r.startedAt)],
+  ];
+  dom.diagBody.innerHTML = rows.map(([k, v]) =>
+    `<div class="diag-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`
+  ).join('');
+});
+
+dom.diagClose.addEventListener('click', () => closePanel(dom.diagOverlay));
+dom.diagOverlay.addEventListener('click', (e) => {
+  if (e.target === dom.diagOverlay) closePanel(dom.diagOverlay);
+});
+
+dom.diagExport.addEventListener('click', async () => {
+  const data = await api('/api/export');
+  const json = JSON.stringify(data, null, 2);
+  try {
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `antigravity-pool-snapshot-${Date.now()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出脱敏快照 JSON', 'ok');
+  } catch {
+    await navigator.clipboard?.writeText(json).catch(() => {});
+    toast('已复制脱敏快照到剪贴板', 'ok');
+  }
+});
+
+// ------------------------------------------------------------ logs & boot
+
+dom.logToggle.addEventListener('click', () => {
+  const open = dom.logBodyWrap.classList.toggle('is-open');
+  dom.logToggle.setAttribute('aria-expanded', String(open));
+  dom.logToggle.classList.toggle('open', open);
+});
+
+load();
+schedulePoll();
