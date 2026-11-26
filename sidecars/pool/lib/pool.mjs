@@ -226,6 +226,7 @@ export function publicAccount(account, activeId) {
       error: q.error ?? null,
       network: Boolean(q.network),
       forbidden: Boolean(q.forbidden),
+      needsReauth: Boolean(q.needsReauth),
       tokenDead: Boolean(q.tokenDead),
       staleSince: q.staleSince ?? null,
       tosStrikes: q.tosStrikes ?? 0,
@@ -745,6 +746,7 @@ export async function fetchProjectId(accessToken, { proxyUrl = null } = {}) {
 }
 
 export const RECOVERY_BACKOFF_SEC = [180, 300, 600, 1800, 3600];
+const TOS_RECOVERY_BACKOFF_SEC = [900, 1800, 3600, 7200, 14400];
 const RECOVERY_FLAP_WINDOW_MS = 15 * 60 * 1000;
 
 export function isAutoRecoverableDisabled(account) {
@@ -758,6 +760,7 @@ export function computeNextRecoveryProbeAt(account, {
   now = Date.now(),
   networkError = false,
   needsReauth = false,
+  tosRestricted = false,
   resetTime = null,
   isDisableEvent = false,
   error = null,
@@ -775,10 +778,11 @@ export function computeNextRecoveryProbeAt(account, {
     failStreak = (rec.failStreak ?? 0) + 1;
   }
 
+  const schedule = tosRestricted ? TOS_RECOVERY_BACKOFF_SEC : RECOVERY_BACKOFF_SEC;
   let delayMs;
   if (networkError) delayMs = 120 * 1000;
   else if (needsReauth) delayMs = 3600 * 1000;
-  else delayMs = RECOVERY_BACKOFF_SEC[Math.min(failStreak, RECOVERY_BACKOFF_SEC.length - 1)] * 1000;
+  else delayMs = schedule[Math.min(failStreak, schedule.length - 1)] * 1000;
 
   let nextMs = now + delayMs;
   if (!isDisableEvent && !networkError && !needsReauth && resetTime) {
@@ -812,9 +816,63 @@ export function isRecoveryProbeDue(account, { now = Date.now(), force = false } 
   return true;
 }
 
-export async function checkAccountEligibility(accessToken, { proxyUrl = null } = {}) {
+export async function probeAccountInference(accessToken, {
+  host = DAILY,
+  projectId = null,
+  modelId = null,
+  proxyUrl = null,
+} = {}) {
+  const targetHost = host === SANDBOX ? SANDBOX : DAILY;
+  const r = await httpJson(`${targetHost}/v1internal:generateContent`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': UA,
+    },
+    body: JSON.stringify({
+      project: projectId || 'aicode-consumers',
+      model: modelId || 'gemini-2.5-flash',
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
+        generationConfig: { maxOutputTokens: 1 },
+      },
+    }),
+  }, 12000, { proxyUrl });
+
+  if (r.status === 0) {
+    return { ok: false, status: 0, network: true, error: r.error || 'inference probe unreachable' };
+  }
+  const errMsg = r.data?.error?.message || r.data?.error?.status || `http ${r.status}`;
+  if (r.status === 403 || /TOS_VIOLATION|PERMISSION_DENIED|UNSUPPORTED_LOCATION/i.test(String(errMsg))) {
+    return {
+      ok: false,
+      status: r.status || 403,
+      forbidden: true,
+      tosRestricted: true,
+      error: errMsg,
+    };
+  }
+  if (r.status === 429) {
+    return {
+      ok: false,
+      status: 429,
+      error: r.data?.error?.status || 'inference 429 (quota exhausted)',
+    };
+  }
+  if (r.status >= 500) {
+    return { ok: false, status: r.status, network: true, error: `inference HTTP ${r.status}` };
+  }
+  return { ok: true, status: r.status, projectId: projectId ?? null };
+}
+
+export async function checkAccountEligibility(accessToken, {
+  proxyUrl = null,
+  requireInferenceProbe = false,
+  probeModel = null,
+} = {}) {
   const attempts = [];
-  for (const host of [DAILY, PROD]) {
+  for (const host of [DAILY, SANDBOX]) {
     const r = await httpJson(`${host}/v1internal:loadCodeAssist`, {
       method: 'POST',
       headers: {
@@ -825,12 +883,21 @@ export async function checkAccountEligibility(accessToken, { proxyUrl = null } =
       body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
     }, 10000, { proxyUrl });
     attempts.push({ host, status: r.status, ok: r.ok });
-    if (r.status === 403 || r.status === 429) {
+    if (r.status === 403) {
+      const msg = r.data?.error?.message || r.data?.error?.status || 'http 403';
       return {
         ok: false,
-        status: r.status,
+        status: 403,
         forbidden: true,
-        error: r.data?.error?.status || r.data?.error?.message || `http ${r.status}`,
+        tosRestricted: /TOS_VIOLATION|PERMISSION_DENIED|UNSUPPORTED_LOCATION/i.test(String(msg)),
+        error: msg,
+      };
+    }
+    if (r.status === 429) {
+      return {
+        ok: false,
+        status: 429,
+        error: r.data?.error?.status || 'http 429',
       };
     }
     if (r.ok) {
@@ -845,14 +912,26 @@ export async function checkAccountEligibility(accessToken, { proxyUrl = null } =
           ok: false,
           status: 200,
           ineligible: true,
+          tosRestricted: true,
           error: inelig[0]?.reasonMessage || inelig[0]?.reasonCode || 'account ineligible',
         };
+      }
+      const projectId = payload?.cloudaicompanionProject ?? null;
+      const tier = normalizeTier(payload?.paidTier?.id, payload?.currentTier?.id);
+      if (requireInferenceProbe) {
+        const inf = await probeAccountInference(accessToken, {
+          host,
+          projectId,
+          modelId: probeModel,
+          proxyUrl,
+        });
+        if (!inf.ok) return { ...inf, projectId, tier };
       }
       return {
         ok: true,
         status: 200,
-        projectId: payload?.cloudaicompanionProject ?? null,
-        tier: normalizeTier(payload?.paidTier?.id, payload?.currentTier?.id),
+        projectId,
+        tier,
       };
     }
   }
@@ -965,9 +1044,10 @@ export async function fetchQuotaForToken(token, {
     'User-Agent': UA,
   });
 
-  const summaryHosts = [preferredHost, DAILY, SANDBOX, PROD]
-    .filter((h, idx, arr) => h && arr.indexOf(h) === idx);
+  // Always query authoritative DAILY channel first (never lock onto PROD/SANDBOX fallback).
+  const summaryHosts = [DAILY, SANDBOX];
   const attempts = [];
+  let hit429 = null;
 
   for (let pass = 0; pass < 2; pass++) {
     let hit401 = false;
@@ -980,6 +1060,7 @@ export async function fetchQuotaForToken(token, {
       attempts.push({ host, status: r.status, ok: r.ok });
       if (r.ok) {
         const buckets = normalizeQuotaSummary(r.data);
+        if (!buckets.length) continue;
         return {
           ok: true,
           host,
@@ -996,15 +1077,19 @@ export async function fetchQuotaForToken(token, {
         hit401 = true;
         break;
       }
-      if (r.status === 403 || r.status === 429) {
+      if (r.status === 403) {
         return {
           ok: false,
           stage: 'quota',
-          error: r.data?.error?.status ?? `http ${r.status}`,
-          status: r.status,
+          error: r.data?.error?.status ?? 'http 403',
+          status: 403,
           forbidden: true,
           attempts,
         };
+      }
+      if (r.status === 429) {
+        hit429 = r.data?.error?.status ?? 'http 429';
+        break;
       }
     }
 
@@ -1027,7 +1112,7 @@ export async function fetchQuotaForToken(token, {
     break;
   }
 
-  // Group summary unavailable: fall back to per-model quota (and reuse catalog!).
+  // Group summary unavailable or rate-limited: fall back to per-model quota (and reuse catalog!).
   for (const host of [DAILY, SANDBOX]) {
     const r = await httpJson(`${host}/v1internal:fetchAvailableModels`, {
       method: 'POST',
@@ -1038,20 +1123,49 @@ export async function fetchQuotaForToken(token, {
     if (r.ok) {
       const buckets = modelQuotaToBuckets(r.data);
       const parsedCatalog = parseModelCatalogData(r.data, host);
+      if (buckets.length > 0) {
+        return {
+          ok: true,
+          host,
+          buckets,
+          headroom: deriveHeadroom(buckets),
+          accessToken,
+          expiresIn,
+          idToken,
+          tokenRotated,
+          inlineCatalog: parsedCatalog,
+          attempts,
+          via: 'fetchAvailableModels',
+        };
+      }
+      break;
+    }
+    if (r.status === 403) {
       return {
-        ok: true,
-        host,
-        buckets,
-        headroom: deriveHeadroom(buckets),
-        accessToken,
-        expiresIn,
-        idToken,
-        tokenRotated,
-        inlineCatalog: parsedCatalog,
+        ok: false,
+        stage: 'quota',
+        error: r.data?.error?.status ?? 'http 403',
+        status: 403,
+        forbidden: true,
         attempts,
-        via: 'fetchAvailableModels',
       };
     }
+    if (r.status === 429 && !hit429) {
+      hit429 = r.data?.error?.status ?? 'http 429';
+    }
+  }
+
+  if (hit429) {
+    return {
+      ok: false,
+      stage: 'quota',
+      error: hit429,
+      status: 429,
+      rateLimited: true,
+      forbidden: false,
+      network: false,
+      attempts,
+    };
   }
 
   return {
@@ -1227,11 +1341,12 @@ export async function refreshAllQuotas(pool, {
     ? pool.accounts.filter((a) => filterSet.has(a.id))
     : pool.accounts.filter((a) => !a.disabled || isRecoveryProbeDue(a, { now, force }));
 
-  const staleMs = (pool.settings.pollSec ?? 60) * 1000;
+  const staleMs = Math.max(5000, (pool.settings.pollSec ?? 60) * 1000 - 5000);
 
   const todo = targets.filter((a) => {
     if (a.disabled && !filterSet) return isRecoveryProbeDue(a, { now, force });
     if (force || filterSet) return true;
+    if (a.quota?.host === PROD) return true;
     const at = a.quota?.fetchedAt ? Date.parse(a.quota.fetchedAt) : 0;
     return !at || now - at > staleMs;
   });
@@ -1274,7 +1389,7 @@ export async function refreshAllQuotas(pool, {
 
       const proxyUrl = resolveProxyUrl ? await resolveProxyUrl(acct).catch(() => null) : null;
       const q = await fetchQuotaForToken(token, {
-        preferredHost: acct.quota?.host ?? null,
+        preferredHost: null,
         forceRefreshToken: isRecoveryAttempt,
         proxyUrl,
       });
@@ -1376,11 +1491,24 @@ export async function refreshAllQuotas(pool, {
 
         const prevTos = acct.quota?.tosStrikes ?? 0;
         let recoveredNow = false;
+        const isTosOrRestricted = /TOS_VIOLATION|403|PERMISSION_DENIED|UNSUPPORTED_LOCATION/i.test(String(acct.disabledReason || ''));
 
         if (isRecoveryAttempt) {
           const thresholdPct = pool.settings?.thresholdPct ?? 8;
-          const hasHeadroom = q.headroom.headroomPct === null || q.headroom.headroomPct > thresholdPct;
+          const hasHeadroom = q.headroom.headroomPct !== null && q.headroom.headroomPct > thresholdPct;
           const catalogOk = Boolean(modelCatalog && Array.isArray(modelCatalog.enabled) && modelCatalog.enabled.length > 0);
+          if (hasHeadroom && elig?.ok && catalogOk && isTosOrRestricted) {
+            const probeModel = modelCatalog.enabled.find((id) => /^gemini-(?:2\.5|3(?:\.\d+)?)-flash/i.test(id))
+              || modelCatalog.enabled.find((id) => /^gemini-.*flash/i.test(id))
+              || modelCatalog.enabled.find((id) => /^gemini-/i.test(id))
+              || modelCatalog.enabled[0];
+            elig = await probeAccountInference(q.accessToken, {
+              host: q.host || DAILY,
+              projectId: elig.projectId || nextToken.project_id,
+              modelId: probeModel,
+              proxyUrl,
+            }).catch((e) => ({ ok: false, network: true, error: String(e?.message || e) }));
+          }
           const eligOk = Boolean(elig?.ok);
 
           if (hasHeadroom && eligOk && catalogOk) {
@@ -1404,7 +1532,7 @@ export async function refreshAllQuotas(pool, {
             recovered.push({ id: acct.id, email: acct.email, prevReason, pct: q.headroom.headroomPct });
           } else {
             const failReason = !hasHeadroom
-              ? `额度仍偏低 (${q.headroom.headroomPct}% <= ${thresholdPct}%)`
+              ? `额度仍偏低 (${q.headroom.headroomPct ?? '未知'}% <= ${thresholdPct}%)`
               : (!eligOk ? (elig?.error || '上游资格校验未通过') : '模型列表暂不可用');
             const matchBucket = (q.buckets || []).find((b) => b.bucketId === q.headroom.binding)
               || (q.buckets || []).find((b) => b.resetTime);
@@ -1412,6 +1540,7 @@ export async function refreshAllQuotas(pool, {
             acct.recovery = computeNextRecoveryProbeAt(acct, {
               now: Date.now(),
               networkError: Boolean(elig?.network),
+              tosRestricted: Boolean(elig?.tosRestricted || isTosOrRestricted),
               resetTime: !hasHeadroom ? (matchBucket?.resetTime ?? null) : null,
               error: failReason,
             });
@@ -1432,6 +1561,7 @@ export async function refreshAllQuotas(pool, {
           weeklyPct: q.headroom.weeklyPct,
           host: q.host,
           error: null,
+          rateLimited: false,
           tosStrikes: recoveredNow ? 0 : prevTos,
           lastTosAt: recoveredNow ? null : (acct.quota?.lastTosAt ?? null),
           modelCatalog,
@@ -1450,6 +1580,7 @@ export async function refreshAllQuotas(pool, {
           fetchedAt: new Date().toISOString(),
           error: q.error ? `${q.stage}: ${q.error}` : 'quota failed',
           network,
+          rateLimited: Boolean(q.rateLimited),
           tokenDead: Boolean(q.tokenDead),
           needsReauth: Boolean(q.needsReauth),
         };
@@ -1461,11 +1592,13 @@ export async function refreshAllQuotas(pool, {
           delete acct.quota.staleSince;
         }
         if (isRecoveryAttempt) {
+          const isTosOrRestricted = /TOS_VIOLATION|403|PERMISSION_DENIED|UNSUPPORTED_LOCATION/i.test(String(acct.disabledReason || '')) || Boolean(q.forbidden);
           acct.disabled = true;
           acct.recovery = computeNextRecoveryProbeAt(acct, {
             now: Date.now(),
             networkError: network,
             needsReauth: Boolean(q.needsReauth || q.tokenDead),
+            tosRestricted: isTosOrRestricted,
             error: acct.quota.error,
           });
         }

@@ -69,6 +69,15 @@ if ($running.Count -gt 0) {
 # ---------------------------------------------------------------- relay config
 
 $relayUrl = $null
+$appProxyUrl = $null
+$PluginDir = Join-Path $env:USERPROFILE '.gemini\config\plugins\antigravity-account-pool'
+$RelayJs = Join-Path $PluginDir 'sidecars\pool\relay-daemon.mjs'
+$NodeExe = 'C:\Program Files\nodejs\node.exe'
+if (-not (Test-Path $NodeExe)) {
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($cmd) { $NodeExe = $cmd.Source }
+}
+
 if (-not $NoRelay) {
     if (-not (Test-Path $DataDir)) {
         New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
@@ -88,20 +97,56 @@ if (-not $NoRelay) {
 
     $relayUrl = "http://127.0.0.1:$RelayPort"
 
-    # Probe it. The sidecar starts the relay; if it is not up yet, Antigravity
-    # would have nothing to talk to, so fail loudly instead of hanging.
+    if ((Test-Path $RelayJs) -and $NodeExe -and (Test-Path $NodeExe)) {
+        try { & $NodeExe $RelayJs --check-stale --port $RelayPort | Out-Null } catch { }
+    }
+
+    # Probe it. If not running yet, spawn the standalone daemon automatically.
     $ok = $false
-    for ($i = 0; $i -lt 20; $i++) {
+    for ($i = 0; $i -lt 4; $i++) {
         try {
             $r = Invoke-WebRequest -Uri "$relayUrl/__pool/health" -TimeoutSec 2 -UseBasicParsing
             if ($r.StatusCode -eq 200) { $ok = $true; break }
         } catch {
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 300
+        }
+    }
+
+    if (-not $ok -and (Test-Path $RelayJs) -and $NodeExe -and (Test-Path $NodeExe)) {
+        Write-Step "starting standalone relay daemon..."
+        foreach ($v in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')) {
+            Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+        }
+        Start-Process -FilePath $NodeExe -ArgumentList @($RelayJs, '--port', "$RelayPort") -WindowStyle Hidden | Out-Null
+        for ($i = 0; $i -lt 30; $i++) {
+            try {
+                $r = Invoke-WebRequest -Uri "$relayUrl/__pool/health" -TimeoutSec 2 -UseBasicParsing
+                if ($r.StatusCode -eq 200) { $ok = $true; break }
+            } catch {
+                Start-Sleep -Milliseconds 500
+            }
         }
     }
 
     if ($ok) {
         Write-Step "relay reachable at $relayUrl"
+        $appProxyPort = 24088
+        if (Test-Path $RelayFile) {
+            try {
+                $info2 = Get-Content $RelayFile -Raw | ConvertFrom-Json
+                if ($info2.appProxyPort) { $appProxyPort = [int]$info2.appProxyPort }
+            } catch { }
+        }
+        $candAppUrl = "http://127.0.0.1:$appProxyPort"
+        try {
+            $ap = Invoke-WebRequest -Uri "$candAppUrl/__app_proxy/health" -TimeoutSec 2 -UseBasicParsing
+            if ($ap.StatusCode -eq 200) {
+                $appProxyUrl = $candAppUrl
+                Write-Step "app proxy reachable at $appProxyUrl"
+            }
+        } catch {
+            Write-Step "app proxy not active on $candAppUrl"
+        }
     } else {
         Write-Host ""
         Write-Host "Relay is not answering at $relayUrl" -ForegroundColor Red
@@ -119,16 +164,33 @@ if (-not $NoRelay) {
 
 Write-Head "Launching"
 
+$launchArgs = @()
 if ($relayUrl) {
     $env:CLOUD_CODE_URL = $relayUrl
     Write-Step "CLOUD_CODE_URL=$relayUrl"
+    if ($appProxyUrl) {
+        $env:HTTP_PROXY = $appProxyUrl
+        $env:HTTPS_PROXY = $appProxyUrl
+        $env:ALL_PROXY = $appProxyUrl
+        $env:http_proxy = $appProxyUrl
+        $env:https_proxy = $appProxyUrl
+        $env:all_proxy = $appProxyUrl
+        $env:NO_PROXY = "127.0.0.1,localhost,::1"
+        $env:no_proxy = "127.0.0.1,localhost,::1"
+        $launchArgs = @("--proxy-server=$appProxyUrl", "--proxy-bypass-list=localhost;127.0.0.1;[::1]")
+        Write-Step "App Proxy=$appProxyUrl"
+    }
 } else {
     Remove-Item Env:\CLOUD_CODE_URL -ErrorAction SilentlyContinue
 }
 
 # Start-Process inherits this process's environment, which is where the
-# CLOUD_CODE_URL value has to be for the language server to pick it up.
-$proc = Start-Process -FilePath $ExePath -PassThru
+# CLOUD_CODE_URL and proxy values have to be for the language server to pick up.
+if ($launchArgs.Count -gt 0) {
+    $proc = Start-Process -FilePath $ExePath -ArgumentList $launchArgs -PassThru
+} else {
+    $proc = Start-Process -FilePath $ExePath -PassThru
+}
 Write-Step "started pid $($proc.Id)"
 
 Write-Host ""

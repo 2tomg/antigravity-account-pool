@@ -10,6 +10,7 @@
 
 import {
   existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync, chmodSync, readdirSync, rmSync,
+  statSync, truncateSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -44,6 +45,8 @@ export function emptyProxyStore() {
   return {
     version: 1,
     globalProxyId: null,
+    appProxyMode: 'inherit', // 'inherit' (follow globalProxyId) | 'direct' | 'node'
+    appProxyId: null,
     corePath: null,
     subscriptions: [],
     proxies: [],
@@ -71,6 +74,8 @@ export function loadProxyStore(dataDir = resolveDataDir()) {
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'));
     const store = { ...emptyProxyStore(), ...raw };
+    store.appProxyMode = ['inherit', 'direct', 'node'].includes(store.appProxyMode) ? store.appProxyMode : 'inherit';
+    store.appProxyId = store.appProxyMode === 'node' ? (store.appProxyId || null) : null;
     store.subscriptions = Array.isArray(raw?.subscriptions) ? raw.subscriptions : [];
     store.proxies = Array.isArray(raw?.proxies) ? raw.proxies : [];
     store.accountProxies = raw?.accountProxies && typeof raw.accountProxies === 'object' ? { ...raw.accountProxies } : {};
@@ -119,6 +124,17 @@ export function pruneProxyStore(store, validAccountIds = null) {
   const nodeIds = new Set((store.proxies || []).map((p) => p?.id).filter(Boolean));
   if (store.globalProxyId && !nodeIds.has(store.globalProxyId)) {
     store.globalProxyId = null;
+  }
+  if (!['inherit', 'direct', 'node'].includes(store.appProxyMode)) {
+    store.appProxyMode = 'inherit';
+  }
+  if (store.appProxyMode === 'node') {
+    if (!store.appProxyId || !nodeIds.has(store.appProxyId)) {
+      store.appProxyMode = 'inherit';
+      store.appProxyId = null;
+    }
+  } else {
+    store.appProxyId = null;
   }
   const acctSet = validAccountIds ? new Set(validAccountIds) : null;
   const nextAcct = {};
@@ -184,6 +200,23 @@ export function resolveEffectiveProxyNode(store, accountId) {
   }
   if (pref.mode === 'node' && pref.proxyId) {
     const node = (store.proxies || []).find((p) => p.id === pref.proxyId) || null;
+    if (node) return { mode: 'node', proxyId: node.id, node, inherited: false };
+  }
+  if (store.globalProxyId) {
+    const gNode = (store.proxies || []).find((p) => p.id === store.globalProxyId) || null;
+    if (gNode) return { mode: 'inherit', proxyId: gNode.id, node: gNode, inherited: true };
+  }
+  return { mode: 'inherit', proxyId: null, node: null, inherited: false };
+}
+
+export function resolveEffectiveAppProxyNode(store) {
+  if (!store) return { mode: 'inherit', proxyId: null, node: null, inherited: false };
+  const mode = ['inherit', 'direct', 'node'].includes(store.appProxyMode) ? store.appProxyMode : 'inherit';
+  if (mode === 'direct') {
+    return { mode: 'direct', proxyId: null, node: null, inherited: false };
+  }
+  if (mode === 'node' && store.appProxyId) {
+    const node = (store.proxies || []).find((p) => p.id === store.appProxyId) || null;
     if (node) return { mode: 'node', proxyId: node.id, node, inherited: false };
   }
   if (store.globalProxyId) {
@@ -513,6 +546,9 @@ export function collectRequiredListenerIds(store, extraIds = []) {
   if (store?.globalProxyId && validIds.has(store.globalProxyId)) {
     wanted.add(store.globalProxyId);
   }
+  if (store?.appProxyMode === 'node' && store.appProxyId && validIds.has(store.appProxyId)) {
+    wanted.add(store.appProxyId);
+  }
   for (const cfg of Object.values(store?.accountProxies || {})) {
     if (cfg?.mode === 'node' && cfg.proxyId && validIds.has(cfg.proxyId)) {
       wanted.add(cfg.proxyId);
@@ -738,6 +774,22 @@ export async function syncProxyCore(store, {
     writeFileSync(cfgFile, yaml, 'utf8');
 
     const logFile = join(dataDir, 'logs', 'mihomo.log');
+    try {
+      const lst = statSync(logFile, { throwIfNoEntry: false });
+      if (lst && lst.size > 5 * 1024 * 1024) {
+        try {
+          renameSync(logFile, `${logFile}.1`);
+        } catch {
+          try { truncateSync(logFile, 0); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+
+    const cleanEnv = { ...process.env };
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      delete cleanEnv[k];
+    }
+
     const { openSync, closeSync } = await import('node:fs');
     const logFd = openSync(logFile, 'a');
     let child;
@@ -745,6 +797,7 @@ export async function syncProxyCore(store, {
       child = spawn(core.path, ['-d', proxyWorkDir, '-f', cfgFile], {
         detached: true,
         windowsHide: true,
+        env: cleanEnv,
         stdio: ['ignore', logFd, logFd],
       });
       child.unref();
@@ -826,19 +879,13 @@ function directSimpleProxyUrl(node) {
   return `${proto}://${auth}${host}:${node.port}`;
 }
 
-/**
- * Resolve the actual local proxy URL (http://127.0.0.1:<port> or direct http/socks5)
- * for an account (or global when accountId is null). Returns null for direct.
- */
-export async function resolveAccountProxyUrl(store, accountId, {
+async function resolveProxyUrlForResolvedNode(store, node, {
   dataDir = resolveDataDir(),
   autoStart = true,
   log = () => {},
 } = {}) {
-  const resolved = resolveEffectiveProxyNode(store, accountId);
-  if (!resolved.node) return null;
+  if (!node) return null;
 
-  const node = resolved.node;
   const rt = readProxyRuntime(dataDir);
   let port = rt?.listeners?.[node.id] || null;
   if (port && rt?.ctrlPort) {
@@ -877,6 +924,21 @@ export async function resolveAccountProxyUrl(store, accountId, {
   }
   if (simple) return simple;
   return null;
+}
+
+/**
+ * Resolve the actual local proxy URL (http://127.0.0.1:<port> or direct http/socks5)
+ * for an account (or global when accountId is null). Returns null for direct.
+ */
+export async function resolveAccountProxyUrl(store, accountId, opts = {}) {
+  const resolved = resolveEffectiveProxyNode(store, accountId);
+  return resolveProxyUrlForResolvedNode(store, resolved.node, opts);
+}
+
+/** Resolve the effective local proxy URL for Antigravity client / app-level traffic. */
+export async function resolveAppProxyUrl(store, opts = {}) {
+  const resolved = resolveEffectiveAppProxyNode(store);
+  return resolveProxyUrlForResolvedNode(store, resolved.node, opts);
 }
 
 export async function testProxyNode(store, proxyId, {

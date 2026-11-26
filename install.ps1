@@ -179,8 +179,12 @@ if (-not (Test-Path $DataDir)) {
 } else {
     $poolFile = Join-Path $DataDir 'pool.json'
     if (Test-Path $poolFile) {
-        $pool = Get-Content $poolFile -Raw | ConvertFrom-Json
-        Write-Step "existing pool: $($pool.accounts.Count) accounts"
+        try {
+            $pool = Get-Content $poolFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Write-Step "existing pool: $($pool.accounts.Count) accounts"
+        } catch {
+            Write-Step "existing pool present"
+        }
     } else {
         Write-Step "data dir present, no pool.json yet"
     }

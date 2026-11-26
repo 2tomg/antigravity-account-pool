@@ -14,7 +14,7 @@
  * as failed rather than silently left in place.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -109,7 +109,7 @@ export async function detectActiveAccount() {
 }
 
 /** Ensure the account's access token is fresh before writing it out. */
-async function freshToken(account, log) {
+async function freshToken(account, log, proxyUrl = null) {
   const token = decodeToken(account);
   if (!token?.refresh_token) throw new Error('account has no refresh_token');
 
@@ -121,7 +121,7 @@ async function freshToken(account, log) {
   }
 
   log(`refreshing access token for ${account.email}`);
-  const ref = await refreshAccessToken(token.refresh_token, token.oauth_client_key);
+  const ref = await refreshAccessToken(token.refresh_token, token.oauth_client_key, { proxyUrl });
   if (!ref.ok) throw new Error(`refresh failed: ${ref.error}`);
   return {
     ...token,
@@ -167,7 +167,7 @@ export async function switchAccount(account, options = {}, log = () => {}) {
   // ---- 0. preflight: capture current state + back up the blob
   let token;
   try {
-    token = await freshToken(account, log);
+    token = await freshToken(account, log, options.proxyUrl ?? null);
     step('token', true, `access token ready (expires ${new Date((token.expiry_timestamp || 0) * 1000).toISOString()})`);
   } catch (e) {
     step('token', false, e.message);
@@ -344,9 +344,17 @@ export async function switchAccount(account, options = {}, log = () => {}) {
       }
 
       try {
-        execFileSync('cmd', ['/c', 'start', '', exe], {
-          encoding: 'utf8', timeout: 20000, windowsHide: true, detached: true,
+        const launchArgs = [];
+        const appProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
+        if (/^http:\/\/127\.0\.0\.1:\d+/i.test(appProxy)) {
+          launchArgs.push(`--proxy-server=${appProxy}`, '--proxy-bypass-list=localhost;127.0.0.1;[::1]');
+        }
+        const child = spawn(exe, launchArgs, {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
         });
+        child.unref();
         step('restart.launch', true, exe);
       } catch (e) {
         step('restart.launch', false, e.message);

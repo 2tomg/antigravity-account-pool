@@ -58,7 +58,7 @@ export function accountHealth(account, { now = Date.now(), lowPct = LOW_PCT } = 
     return {
       state: 'forbidden',
       label: '请求受限',
-      detail: q.error || '上游返回 403 / 429',
+      detail: q.error || '上游返回 403',
       needsReauth: false,
       severity: 2,
     };
@@ -99,7 +99,7 @@ export function accountHealth(account, { now = Date.now(), lowPct = LOW_PCT } = 
     };
   }
 
-  if (q.error && q.headroomPct === null && q.headroomPct === undefined) {
+  if (q.error && (q.headroomPct === null || q.headroomPct === undefined)) {
     return {
       state: 'unknown',
       label: '状态未知',

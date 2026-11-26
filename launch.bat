@@ -127,6 +127,11 @@ rem is 0 on any completed response (including 4xx) and non-zero on failure to
 rem connect. That is exactly the signal needed: "is something listening".
 set "CURL=%SystemRoot%\System32\curl.exe"
 if not exist "%CURL%" set "CURL=curl"
+set "RELAY_JS=%PLUGIN_DIR%\sidecars\pool\relay-daemon.mjs"
+
+if exist "%RELAY_JS%" if exist "%NODE_EXE%" (
+  "%NODE_EXE%" "%RELAY_JS%" --check-stale --port %RELAY_PORT% >NUL 2>&1
+)
 
 set "RELAY_OK=0"
 set "TRIES=0"
@@ -147,7 +152,6 @@ rem point it is necessarily down. Start a standalone daemon that outlives
 rem Antigravity restarts, then probe again.
 :spawnrelay
 echo [.] relay not running - starting standalone daemon...
-set "RELAY_JS=%PLUGIN_DIR%\sidecars\pool\relay-daemon.mjs"
 if not exist "%RELAY_JS%" (
   echo [X] relay-daemon.mjs not found at:
   echo     %RELAY_JS%
@@ -159,6 +163,14 @@ if not exist "%NODE_EXE%" (
   echo     Install Node.js 18+ or edit NODE_EXE at the top of this file.
   goto fail
 )
+
+rem Clear proxy env before spawning daemon so mihomo/relay never recurse into app proxy.
+set "HTTP_PROXY="
+set "HTTPS_PROXY="
+set "ALL_PROXY="
+set "http_proxy="
+set "https_proxy="
+set "all_proxy="
 
 rem Detach: /B keeps it in this console's job, but the daemon is independent of
 rem Antigravity. A hidden window avoids a stray terminal.
@@ -197,15 +209,50 @@ echo [.] relay OK
 rem -------------------------------------------------------------------- launch
 :launch
 echo.
+set "APP_PROXY_URL="
+set "PROXY_ARGS="
 if "%NO_RELAY%"=="0" (
   set "CLOUD_CODE_URL=%RELAY_URL%"
   echo [.] CLOUD_CODE_URL=!CLOUD_CODE_URL!
+
+  set "APP_PROXY_PORT=24088"
+  if exist "%DATA_DIR%\relay.json" (
+    for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$j = Get-Content -Raw -LiteralPath '%DATA_DIR%\relay.json' ^| ConvertFrom-Json; if ($j.appProxyPort) { $j.appProxyPort }" 2^>nul`) do (
+      echo %%A | findstr /R "^[0-9][0-9]*$" >nul 2>&1
+      if not errorlevel 1 set "APP_PROXY_PORT=%%A"
+    )
+  )
+  set "APP_PROXY_CAND=http://127.0.0.1:!APP_PROXY_PORT!"
+  "%CURL%" -s -o NUL --max-time 2 "!APP_PROXY_CAND!/__app_proxy/health" >NUL 2>&1
+  if not errorlevel 1 (
+    set "APP_PROXY_URL=!APP_PROXY_CAND!"
+    set "HTTP_PROXY=!APP_PROXY_URL!"
+    set "HTTPS_PROXY=!APP_PROXY_URL!"
+    set "ALL_PROXY=!APP_PROXY_URL!"
+    set "http_proxy=!APP_PROXY_URL!"
+    set "https_proxy=!APP_PROXY_URL!"
+    set "all_proxy=!APP_PROXY_URL!"
+    set "NO_PROXY=127.0.0.1,localhost,::1"
+    set "no_proxy=127.0.0.1,localhost,::1"
+    set "PROXY_ARGS=--proxy-server=!APP_PROXY_URL! --proxy-bypass-list=localhost;127.0.0.1;[::1]"
+    echo [.] App Proxy=!APP_PROXY_URL!
+  ) else (
+    echo [.] App Proxy not active on !APP_PROXY_CAND!
+  )
 ) else (
   echo [.] CLOUD_CODE_URL not set
 )
 
 echo [.] starting Antigravity...
-start "" "%EXE%"
+start "" "%EXE%" %PROXY_ARGS%
+
+rem Clear proxy env from launcher process so guardian respawns of relay-daemon never inherit it.
+set "HTTP_PROXY="
+set "HTTPS_PROXY="
+set "ALL_PROXY="
+set "http_proxy="
+set "https_proxy="
+set "all_proxy="
 
 rem Guardian loop.
 rem

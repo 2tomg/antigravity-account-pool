@@ -8,8 +8,10 @@
  */
 
 import { createServer } from 'node:http';
-import { appendFileSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import net from 'node:net';
+import { appendFileSync, mkdirSync, statSync, readFileSync, renameSync, truncateSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 
@@ -17,11 +19,11 @@ import {
   loadPool, decodeTokenAsync, warmTokenCache, refreshAccessToken,
   LOG_DIR, POOL_FILE, DATA_DIR, accountSupportsModel, pruneConversationBindings,
 } from './lib/pool.mjs';
-import { requestViaProxy } from './lib/proxy-http.mjs';
+import { requestViaProxy, openProxySocket } from './lib/proxy-http.mjs';
 import {
   loadProxyStore, readProxyRuntime, resolveAccountProxyUrl,
-  resolveEffectiveProxyNode, proxiesFileFor, proxyRuntimeFileFor,
-  invalidateMihomoAliveCache,
+  resolveEffectiveProxyNode, resolveAppProxyUrl, resolveEffectiveAppProxyNode,
+  proxiesFileFor, proxyRuntimeFileFor, invalidateMihomoAliveCache,
 } from './lib/proxy-manager.mjs';
 
 // ------------------------------------------------------------------ config
@@ -33,9 +35,24 @@ function arg(name, fallback) {
 }
 
 const PORT = Number(arg('port', '18090'));
+const APP_PROXY_PORT = Number(arg('app-proxy-port', '24088'));
 const UPSTREAM = arg('upstream', 'https://daily-cloudcode-pa.googleapis.com');
 const HOST = arg('host', '127.0.0.1');
 const QUIET = args.includes('--quiet');
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+export const RELAY_BUILD_ID = (() => {
+  try {
+    const h = createHash('sha256');
+    for (const rel of ['relay.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs']) {
+      h.update(rel);
+      h.update(readFileSync(join(__dirname, rel)));
+    }
+    return h.digest('hex').slice(0, 16);
+  } catch {
+    return 'v2';
+  }
+})();
 
 let upstreamBase = UPSTREAM;
 let logSink = null;
@@ -43,12 +60,43 @@ let pruneTimer = null;
 
 mkdirSync(LOG_DIR, { recursive: true });
 const LOG_FILE = join(LOG_DIR, 'relay.log');
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+let stdoutBroken = false;
+let inLog = false;
+let logWrites = 0;
+
+process.stdout?.on?.('error', () => { stdoutBroken = true; });
+process.stderr?.on?.('error', () => { /* ignore broken pipe */ });
+
+function rotateLogIfNeeded(file = LOG_FILE, maxBytes = MAX_LOG_BYTES) {
+  try {
+    const st = statSync(file, { throwIfNoEntry: false });
+    if (st && st.size > maxBytes) {
+      try {
+        renameSync(file, `${file}.1`);
+      } catch {
+        try { truncateSync(file, 0); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+rotateLogIfNeeded();
 
 function log(msg) {
-  const line = `${new Date().toISOString()} ${msg}\n`;
-  try { appendFileSync(LOG_FILE, line, 'utf8'); } catch { /* ignore */ }
-  if (logSink) { try { logSink(line.trimEnd()); } catch { /* ignore */ } }
-  if (!QUIET) process.stdout.write(line);
+  if (inLog) return;
+  inLog = true;
+  try {
+    const line = `${new Date().toISOString()} ${msg}\n`;
+    if ((++logWrites % 100) === 1) rotateLogIfNeeded();
+    try { appendFileSync(LOG_FILE, line, 'utf8'); } catch { /* ignore */ }
+    if (logSink) { try { logSink(line.trimEnd()); } catch { /* ignore */ } }
+    if (!QUIET && !stdoutBroken && process.stdout?.writable) {
+      try { process.stdout.write(line); } catch { stdoutBroken = true; }
+    }
+  } finally {
+    inLog = false;
+  }
 }
 
 // ------------------------------------------------------------------ state
@@ -66,6 +114,12 @@ const state = {
   sidecarControl: null,
   bindings: new Map(), // explicit conversationId -> accountId
   inFlightByAccount: new Map(), // accountId -> active request count
+  appProxy: {
+    port: null,
+    url: null,
+    requests: 0,
+    lastProxyName: null,
+  },
   stats: {
     requests: 0,
     switched: 0,
@@ -179,6 +233,7 @@ let proxyRuntimeMtime = 0;
 let lastStatCheckMs = 0;
 const TOS_STRIKES_BEFORE_DISABLE = 5;
 const bannedByRelay = new Map(); // accountId -> bannedAtMs
+const cooldownUntil = new Map(); // accountId -> untilMs
 
 function reloadPoolIfChanged() {
   const now = Date.now();
@@ -192,6 +247,8 @@ function reloadPoolIfChanged() {
     if (m !== proxyStoreMtime || !state.proxyStore) {
       proxyStoreMtime = m;
       state.proxyStore = loadProxyStore(state.dataDir);
+      invalidateMihomoAliveCache(state.dataDir);
+      cooldownUntil.clear();
     }
     const rFile = proxyRuntimeFileFor(state.dataDir);
     const rtSt = statSync(rFile, { throwIfNoEntry: false });
@@ -199,6 +256,7 @@ function reloadPoolIfChanged() {
     if (rm !== proxyRuntimeMtime) {
       proxyRuntimeMtime = rm;
       state.proxyRuntime = readProxyRuntime(state.dataDir);
+      invalidateMihomoAliveCache(state.dataDir);
     }
   } catch { /* ignore */ }
 
@@ -238,8 +296,18 @@ function accountById(id) {
   return state.pool?.accounts.find((a) => a.id === id && !a.disabled) ?? null;
 }
 
+function isRestrictedOrCooledDown(acct, now = Date.now()) {
+  if (!acct) return true;
+  if (acct.quota?.tokenDead || acct.quota?.needsReauth || acct.quota?.forbidden) return true;
+  const until = cooldownUntil.get(acct.id);
+  if (until && until > now) return true;
+  if (until && until <= now) cooldownUntil.delete(acct.id);
+  return false;
+}
+
 function usableAccounts() {
-  return (state.pool?.accounts || []).filter((a) => !a.disabled && !a.quota?.tokenDead);
+  const now = Date.now();
+  return (state.pool?.accounts || []).filter((a) => !a.disabled && !isRestrictedOrCooledDown(a, now));
 }
 
 function headroomOf(acct) {
@@ -301,11 +369,12 @@ function isIdentityRequest(path) {
 }
 
 function chooseAccount(key, modelId = null) {
+  const now = Date.now();
   if (key) {
     const boundId = state.bindings.get(key);
     if (boundId) {
       const boundAcct = accountById(boundId);
-      if (boundAcct && !boundAcct.quota?.tokenDead && headroomOf(boundAcct) > 2 && accountSupportsModel(boundAcct, modelId)) {
+      if (boundAcct && !isRestrictedOrCooledDown(boundAcct, now) && headroomOf(boundAcct) > 2 && accountSupportsModel(boundAcct, modelId)) {
         return { account: boundAcct, reason: 'bound' };
       }
     }
@@ -313,11 +382,11 @@ function chooseAccount(key, modelId = null) {
     const pinned = affinity.get(key);
     if (pinned) {
       const a = accountById(pinned.accountId);
-      if (a && !a.quota?.tokenDead && headroomOf(a) > 2 && accountSupportsModel(a, modelId)) {
-        pinned.lastSeen = Date.now();
+      if (a && !isRestrictedOrCooledDown(a, now) && headroomOf(a) > 2 && accountSupportsModel(a, modelId)) {
+        pinned.lastSeen = now;
         return { account: a, reason: 'affinity' };
       }
-      if (!a || a.quota?.tokenDead || headroomOf(a) <= 2 || !accountSupportsModel(a, modelId)) {
+      if (!a || isRestrictedOrCooledDown(a, now) || headroomOf(a) <= 2 || !accountSupportsModel(a, modelId)) {
         affinity.delete(key);
       }
     }
@@ -331,19 +400,23 @@ function chooseAccount(key, modelId = null) {
   }
 
   const active = accountById(state.activeId);
-  if (active && headroomOf(active) > 2 && accountSupportsModel(active, modelId)) {
+  if (active && !isRestrictedOrCooledDown(active, now) && headroomOf(active) > 2 && accountSupportsModel(active, modelId)) {
     return { account: active, reason: 'active' };
   }
 
   const best = pickBest(state.activeId ? [state.activeId] : [], modelId);
   if (best) return { account: best, reason: 'best' };
 
-  const anyHeadroom = active && headroomOf(active) > 2;
+  const anyHeadroom = active && !isRestrictedOrCooledDown(active, now) && headroomOf(active) > 2;
   if (anyHeadroom) return { account: active, reason: 'no-capable-account' };
 
-  return accountById(state.activeId)
-    ? { account: accountById(state.activeId), reason: 'fallback-active' }
-    : { account: usableAccounts()[0] ?? null, reason: 'fallback-first' };
+  const firstUsable = usableAccounts()[0] ?? null;
+  if (firstUsable) return { account: firstUsable, reason: 'fallback-first' };
+
+  const nonDead = (state.pool?.accounts || []).filter((a) => !a.disabled && !a.quota?.tokenDead && !a.quota?.needsReauth);
+  return (active && !active.quota?.tokenDead && !active.quota?.needsReauth)
+    ? { account: active, reason: 'fallback-active' }
+    : { account: nonDead[0] ?? null, reason: 'fallback-last' };
 }
 
 function pin(key, accountId) {
@@ -402,6 +475,7 @@ function noteUsage(acct, path, proxyName = null) {
 function noteUpstreamStatus(acct, status, path, bodyText = '') {
   if (status < 400) {
     state.consecutive429 = 0;
+    cooldownUntil.delete(acct.id);
     return 'ok';
   }
 
@@ -412,12 +486,17 @@ function noteUpstreamStatus(acct, status, path, bodyText = '') {
   if (status === 429 || (status === 403 && isQuota && !isTos)) {
     state.consecutive429++;
     log(`upstream ${status} (quota) from ${acct.email} on ${path} — cooling down`);
-    acct.quota = {
+    const qPatch = {
       ...(acct.quota || {}),
       headroomPct: 0,
       lastExhaustedAt: new Date().toISOString(),
       error: `upstream ${status}: quota`,
     };
+    if (qPatch.fiveHourPct !== null && qPatch.fiveHourPct !== undefined) {
+      qPatch.fiveHourPct = 0;
+    }
+    acct.quota = qPatch;
+    cooldownUntil.set(acct.id, Date.now() + 60 * 1000);
     tokenCache.delete(acct.id);
     for (const [k, v] of affinity) if (v.accountId === acct.id) affinity.delete(k);
     persistAccountPatch(acct.id, { quota: { ...acct.quota } });
@@ -431,8 +510,13 @@ function noteUpstreamStatus(acct, status, path, bodyText = '') {
 
     if (strikes < TOS_STRIKES_BEFORE_DISABLE) {
       log(`upstream 403 TOS on ${acct.email} (strike ${strikes}/${TOS_STRIKES_BEFORE_DISABLE}) — routing around, not disabling`);
+      cooldownUntil.set(acct.id, Date.now() + 2 * 60 * 1000);
       tokenCache.delete(acct.id);
       for (const [k, v] of affinity) if (v.accountId === acct.id) affinity.delete(k);
+      if (state.activeId === acct.id) {
+        const next = pickBest([acct.id]);
+        if (next) state.activeId = next.id;
+      }
       return 'suspended';
     }
 
@@ -456,6 +540,25 @@ function noteUpstreamStatus(acct, status, path, bodyText = '') {
       log(`active account taken out of rotation; routing moved to ${next?.email ?? 'none'}`);
     }
     return 'suspended';
+  }
+
+  if (status === 403) {
+    const coolMs = 5 * 60 * 1000;
+    cooldownUntil.set(acct.id, Date.now() + coolMs);
+    const briefErr = body.replace(/\s+/g, ' ').slice(0, 140);
+    acct.quota = { ...(acct.quota || {}), error: `upstream 403: ${briefErr}` };
+    for (const [k, v] of affinity) if (v.accountId === acct.id) affinity.delete(k);
+    persistAccountPatch(acct.id, { quota: { error: acct.quota.error } });
+    if (state.activeId === acct.id) {
+      const next = pickBest([acct.id]);
+      if (next) {
+        state.activeId = next.id;
+        log(`upstream 403 (restricted) on ${acct.email} — cooling down 5m, routing moved to ${next.email}`);
+        return 'restricted';
+      }
+    }
+    log(`upstream 403 (restricted) on ${acct.email} — cooling down 5m`);
+    return 'restricted';
   }
 
   return 'other';
@@ -565,10 +668,37 @@ async function resolveRelayProxy(account) {
     autoStart: true,
     log,
   }).catch(() => null);
+  if (!proxyUrl) {
+    log(`warning: proxy node "${eff.node.name}" unavailable for ${account?.email ?? 'account'}; falling back direct`);
+  }
   return {
     proxyUrl,
-    proxyName: eff.node.name,
-    proxyId: eff.node.id,
+    proxyName: proxyUrl ? eff.node.name : null,
+    proxyId: proxyUrl ? eff.node.id : null,
+  };
+}
+
+async function resolveAppProxy() {
+  if (!state.proxyStore) {
+    try { state.proxyStore = loadProxyStore(state.dataDir); } catch { return { mode: 'inherit', proxyUrl: null, proxyName: null, proxyId: null }; }
+  }
+  const eff = resolveEffectiveAppProxyNode(state.proxyStore);
+  if (!eff?.node) {
+    return { mode: eff?.mode || 'inherit', proxyUrl: null, proxyName: null, proxyId: null };
+  }
+  const proxyUrl = await resolveAppProxyUrl(state.proxyStore, {
+    dataDir: state.dataDir,
+    autoStart: true,
+    log,
+  }).catch(() => null);
+  if (!proxyUrl) {
+    log(`warning: app proxy node "${eff.node.name}" unavailable; falling back direct`);
+  }
+  return {
+    mode: eff.mode,
+    proxyUrl,
+    proxyName: proxyUrl ? eff.node.name : null,
+    proxyId: proxyUrl ? eff.node.id : null,
   };
 }
 
@@ -584,7 +714,10 @@ async function proxyPassthrough({ req, path, bodyBuf, res }) {
   }
   headers['user-agent'] = (clientUa && /antigravity/i.test(clientUa)) ? clientUa : DEFAULT_UA;
 
-  const px = await resolveRelayProxy(accountById(state.activeId));
+  let px = await resolveAppProxy();
+  if (!px.proxyUrl) {
+    px = await resolveRelayProxy(accountById(state.activeId));
+  }
   const r = await proxyOnce({ method: req.method, path, headers, bodyBuf, proxyUrl: px.proxyUrl });
   if (r.status === 0) {
     if (px.proxyUrl) invalidateMihomoAliveCache(state.dataDir);
@@ -644,14 +777,19 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
       ok: true,
+      pid: process.pid,
+      buildId: RELAY_BUILD_ID,
       startedAt: state.startedAt,
+      appProxyPort: state.appProxy.port,
+      appProxyUrl: state.appProxy.url,
+      appProxy: state.appProxy,
       active: state.activeId ? accountById(state.activeId)?.email ?? null : null,
       activeId: state.activeId,
       multiConversationMode: multiConvMode(),
       bindings: Object.fromEntries(state.bindings),
       inFlightByAccount: Object.fromEntries(state.inFlightByAccount),
       activeConversations: activeConvs,
-      bannedIds: [...bannedByRelay],
+      bannedIds: [...bannedByRelay.keys()],
       accounts: (state.pool?.accounts || []).filter((a) => !a.disabled).map((a) => ({
         id: a.id,
         email: a.email,
@@ -662,6 +800,23 @@ const server = createServer(async (req, res) => {
       stats: state.stats,
       affinitySize: affinity.size,
     }));
+    return;
+  }
+
+  if (path === '/__pool/shutdown' && req.method === 'POST') {
+    const ra = String(req.socket?.remoteAddress || '');
+    const isLocal = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
+    if (!isLocal) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'loopback only' }));
+      return;
+    }
+    log(`shutdown requested via /__pool/shutdown (pid ${process.pid})`);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, pid: process.pid }));
+    setTimeout(() => {
+      stopRelay().catch(() => {}).finally(() => process.exit(0));
+    }, 30);
     return;
   }
 
@@ -700,6 +855,7 @@ const server = createServer(async (req, res) => {
     if (Array.isArray(body.unbanIds)) {
       for (const uid of body.unbanIds) {
         bannedByRelay.delete(uid);
+        cooldownUntil.delete(uid);
         tokenCache.delete(uid);
         const existing = state.pool.accounts.find((a) => a.id === uid);
         if (existing) {
@@ -741,8 +897,14 @@ const server = createServer(async (req, res) => {
           if (inc.tier !== undefined) acct.tier = inc.tier;
           if (inc.pinned !== undefined) acct.pinned = Boolean(inc.pinned);
           acct.disabled = Boolean(inc.disabled);
-          if (inc.disabledReason !== undefined) acct.disabledReason = inc.disabledReason;
-          if (inc.disabledSource !== undefined) acct.disabledSource = inc.disabledSource;
+          if (!acct.disabled) {
+            delete acct.disabledReason;
+            delete acct.disabledSource;
+            cooldownUntil.delete(acct.id);
+          } else {
+            if (inc.disabledReason !== undefined) acct.disabledReason = inc.disabledReason;
+            if (inc.disabledSource !== undefined) acct.disabledSource = inc.disabledSource;
+          }
           if (inc.recoveredAt !== undefined) acct.recoveredAt = inc.recoveredAt;
           if (inc.tokenCipher && inc.tokenCipher !== acct.tokenCipher) {
             acct.tokenCipher = inc.tokenCipher;
@@ -758,6 +920,7 @@ const server = createServer(async (req, res) => {
           const recAt = inc.recoveredAt ? Date.parse(inc.recoveredAt) : 0;
           if (!inc.disabled && recAt && recAt >= bannedAt) {
             bannedByRelay.delete(acct.id);
+            cooldownUntil.delete(acct.id);
             tokenCache.delete(acct.id);
           } else {
             acct.disabled = true;
@@ -797,9 +960,12 @@ const server = createServer(async (req, res) => {
 
     if (body.proxyStore && typeof body.proxyStore === 'object') {
       state.proxyStore = body.proxyStore;
+      invalidateMihomoAliveCache(state.dataDir);
+      cooldownUntil.clear();
     }
     if (body.proxyRuntime && typeof body.proxyRuntime === 'object') {
       state.proxyRuntime = body.proxyRuntime;
+      invalidateMihomoAliveCache(state.dataDir);
     }
 
     if (body.activeId && accountById(body.activeId) && !state.activeId) {
@@ -912,6 +1078,10 @@ const server = createServer(async (req, res) => {
           log(`skipping suspended account ${account.email}, trying next`);
           return { retry: true, reason: 'tos-suspended' };
         }
+        if (verdict === 'restricted') {
+          log(`skipping restricted account ${account.email}, trying next`);
+          return { retry: true, reason: 'http-403-restricted' };
+        }
         return { retry: true, reason: `http-${r.status}` };
       }
 
@@ -947,7 +1117,10 @@ const server = createServer(async (req, res) => {
       const respHeaders = { ...(r.headers ?? {}) };
       delete respHeaders['set-cookie'];
 
-      res.once('close', releaseInFlight);
+      res.once('close', () => {
+        releaseInFlight();
+        if (!res.writableEnded) r.stream?.destroy();
+      });
       res.once('finish', releaseInFlight);
       res.writeHead(r.status, filterResponseHeaders(respHeaders));
       r.stream.pipe(res);
@@ -966,7 +1139,7 @@ const server = createServer(async (req, res) => {
 
   let current = chosen.account;
   let reason = chosen.reason;
-  const maxAttempts = Math.max(1, usableAccounts().length);
+  const maxAttempts = Math.max(1, (state.pool?.accounts || []).filter((a) => !a.disabled && !a.quota?.tokenDead).length);
   for (let i = 0; i < maxAttempts; i++) {
     const r = await attempt(current, reason);
     if (r.done) return;
@@ -1012,10 +1185,219 @@ function filterResponseHeaders(h) {
   return out;
 }
 
+// --------------------------------------------------- Antigravity App Proxy
+
+function parseConnectAuthority(raw) {
+  const s = String(raw || '').trim();
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    if (end > 0) {
+      return {
+        host: s.slice(1, end),
+        port: Number(s.slice(end + 1).replace(/^:/, '')) || 443,
+      };
+    }
+  }
+  const idx = s.lastIndexOf(':');
+  if (idx > 0) {
+    return {
+      host: s.slice(0, idx),
+      port: Number(s.slice(idx + 1)) || 443,
+    };
+  }
+  return { host: s, port: 443 };
+}
+
+function isLoopbackHost(h) {
+  const clean = String(h || '').replace(/^\[|\]$/g, '').toLowerCase();
+  return clean === 'localhost' || clean === '::1' || clean === '127.0.0.1' || /^127\./.test(clean);
+}
+
+function connectDirectTcp(host, port, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const sock = net.connect({ host, port });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      reject(new Error(`direct connect timeout to ${host}:${port}`));
+    }, timeoutMs);
+    sock.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      reject(err);
+    });
+    sock.once('connect', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(sock);
+    });
+  });
+}
+
+const appProxyServer = createServer(async (req, res) => {
+  const rawUrl = req.url || '/';
+  if (rawUrl === '/__app_proxy/health' && req.method === 'GET') {
+    reloadPoolIfChanged();
+    const eff = resolveEffectiveAppProxyNode(state.proxyStore);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      port: state.appProxy.port,
+      url: state.appProxy.url,
+      mode: eff.mode,
+      proxyId: eff.proxyId,
+      proxyName: eff.node?.name ?? null,
+      requests: state.appProxy.requests,
+    }));
+    return;
+  }
+
+  let targetUrl;
+  try {
+    targetUrl = new URL(rawUrl);
+  } catch {
+    res.writeHead(400, { 'content-type': 'text/plain' });
+    res.end('Bad proxy request');
+    return;
+  }
+
+  reloadPoolIfChanged();
+  state.appProxy.requests++;
+
+  try {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyBuf = chunks.length ? Buffer.concat(chunks) : null;
+
+    const outHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      const lk = k.toLowerCase();
+      if (lk === 'proxy-connection' || lk === 'proxy-authorization' || lk === 'connection' || lk === 'keep-alive' || lk === 'transfer-encoding' || lk === 'content-length') continue;
+      outHeaders[k] = v;
+    }
+
+    let proxyUrl = null;
+    if (!isLoopbackHost(targetUrl.hostname)) {
+      const px = await resolveAppProxy();
+      proxyUrl = px.proxyUrl;
+      state.appProxy.lastProxyName = px.proxyName;
+    }
+
+    const r = await requestViaProxy({
+      url: targetUrl,
+      method: req.method,
+      headers: outHeaders,
+      body: bodyBuf,
+      proxyUrl,
+      timeoutMs: 120000,
+    });
+    if (r.status === 0 || !r.stream) {
+      if (proxyUrl) invalidateMihomoAliveCache(state.dataDir);
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end(r.error || 'Bad Gateway');
+      return;
+    }
+
+    res.once('close', () => {
+      if (!res.writableEnded) r.stream?.destroy();
+    });
+    res.writeHead(r.status, filterResponseHeaders(r.headers ?? {}));
+    r.stream.pipe(res);
+    r.stream.on('error', () => res.end());
+  } catch (e) {
+    if (!res.headersSent) {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+    }
+    res.end(String(e?.message || e));
+  }
+});
+
+appProxyServer.on('connect', async (req, clientSocket, head) => {
+  reloadPoolIfChanged();
+  state.appProxy.requests++;
+
+  const { host, port } = parseConnectAuthority(req.url);
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    try { clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* ignore */ }
+    return;
+  }
+
+  let clientClosed = false;
+  let upstream = null;
+  const onClientGone = () => {
+    clientClosed = true;
+    try { upstream?.destroy(); } catch { /* ignore */ }
+  };
+  clientSocket.on('error', onClientGone);
+  clientSocket.on('close', onClientGone);
+
+  let usedProxyUrl = null;
+  try {
+    if (isLoopbackHost(host)) {
+      upstream = await connectDirectTcp(host, port, 10000);
+    } else {
+      const px = await resolveAppProxy();
+      usedProxyUrl = px.proxyUrl;
+      state.appProxy.lastProxyName = px.proxyName;
+      if (usedProxyUrl) {
+        upstream = await openProxySocket({
+          proxyUrl: usedProxyUrl,
+          targetHost: host,
+          targetPort: port,
+          isHttps: false,
+          timeoutMs: 20000,
+        });
+      } else {
+        upstream = await connectDirectTcp(host, port, 15000);
+      }
+    }
+
+    if (clientClosed) {
+      try { upstream.destroy(); } catch { /* ignore */ }
+      return;
+    }
+
+    clientSocket.setNoDelay?.(true);
+    upstream.setNoDelay?.(true);
+    upstream.on('error', () => {
+      if (usedProxyUrl) invalidateMihomoAliveCache(state.dataDir);
+      try { clientSocket.destroy(); } catch { /* ignore */ }
+    });
+    upstream.on('close', () => {
+      try { clientSocket.end(); } catch { /* ignore */ }
+    });
+
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\nProxy-Agent: AntigravityAccountPool\r\n\r\n');
+    if (head?.length) upstream.write(head);
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
+  } catch (e) {
+    if (usedProxyUrl) invalidateMihomoAliveCache(state.dataDir);
+    if (!clientClosed && clientSocket.writable) {
+      try {
+        clientSocket.end(`HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\n${String(e?.message || e)}\r\n`);
+      } catch { /* ignore */ }
+    }
+    try { upstream?.destroy(); } catch { /* ignore */ }
+  }
+});
+
+appProxyServer.on('clientError', (_err, socket) => {
+  if (socket.writable) {
+    try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* ignore */ }
+  }
+});
+
 // ------------------------------------------------------------------- boot
 
 export async function startRelay({
   port = PORT,
+  appProxyPort = APP_PROXY_PORT,
   host = HOST,
   upstream = UPSTREAM,
   pool = null,
@@ -1056,13 +1438,54 @@ export async function startRelay({
     });
   });
 
-  return { port: server.address().port, host, upstream: upstreamBase, url: `http://${host}:${server.address().port}` };
+  if (!appProxyServer.listening) {
+    const appCandidates = appProxyPort === 0
+      ? [0]
+      : [appProxyPort, appProxyPort + 1, appProxyPort + 10, appProxyPort + 11]
+        .filter((p) => Number.isInteger(p) && p > 0 && p < 65536);
+    for (const ap of appCandidates) {
+      try {
+        await new Promise((resolve, reject) => {
+          appProxyServer.once('error', reject);
+          appProxyServer.listen(ap, host, () => {
+            appProxyServer.removeListener('error', reject);
+            resolve();
+          });
+        });
+        const actualPort = appProxyServer.address().port;
+        state.appProxy.port = actualPort;
+        state.appProxy.url = `http://${host}:${actualPort}`;
+        log(`app proxy listening on ${state.appProxy.url}`);
+        break;
+      } catch {
+        // try next candidate port
+      }
+    }
+  } else {
+    const actualPort = appProxyServer.address().port;
+    state.appProxy.port = actualPort;
+    state.appProxy.url = `http://${host}:${actualPort}`;
+  }
+
+  return {
+    port: server.address().port,
+    host,
+    upstream: upstreamBase,
+    url: `http://${host}:${server.address().port}`,
+    appProxyPort: state.appProxy.port,
+    appProxyUrl: state.appProxy.url,
+    buildId: RELAY_BUILD_ID,
+  };
 }
 
 export async function stopRelay() {
   if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; }
-  if (!server.listening) return;
-  await new Promise((resolve) => server.close(resolve));
+  const closers = [];
+  if (server.listening) closers.push(new Promise((resolve) => server.close(resolve)));
+  if (appProxyServer.listening) closers.push(new Promise((resolve) => appProxyServer.close(resolve)));
+  await Promise.all(closers);
+  state.appProxy.port = null;
+  state.appProxy.url = null;
 }
 
 export async function connectRemoteRelay(url) {
@@ -1113,12 +1536,17 @@ export async function remoteSyncPool(url, pool, sidecar = null, { unbanIds = [],
           tier: a.tier ?? null,
           pinned: Boolean(a.pinned),
           disabled: Boolean(a.disabled),
+          disabledSource: a.disabledSource ?? null,
           disabledReason: a.disabledReason ?? null,
+          recoveredAt: a.recoveredAt ?? null,
           tokenCipher: a.tokenCipher,
           tokenMeta: a.tokenMeta ?? null,
           quota: {
             headroomPct: a.quota?.headroomPct ?? null,
+            fiveHourPct: a.quota?.fiveHourPct ?? null,
+            weeklyPct: a.quota?.weeklyPct ?? null,
             tokenDead: Boolean(a.quota?.tokenDead),
+            needsReauth: Boolean(a.quota?.needsReauth),
             forbidden: Boolean(a.quota?.forbidden),
             tosStrikes: a.quota?.tosStrikes ?? 0,
             modelCatalog: a.quota?.modelCatalog ?? null,
@@ -1174,6 +1602,10 @@ export function relayStatus() {
   return {
     listening: server.listening,
     port: server.listening ? server.address()?.port ?? null : null,
+    buildId: RELAY_BUILD_ID,
+    appProxyPort: state.appProxy.port,
+    appProxyUrl: state.appProxy.url,
+    appProxy: state.appProxy,
     upstream: upstreamBase,
     activeEmail: state.activeId ? (state.pool?.accounts.find((a) => a.id === state.activeId)?.email ?? null) : null,
     multiConversationMode: multiConvMode(),
@@ -1240,6 +1672,7 @@ export function relayUnbanAccounts(accountIds = []) {
   for (const id of list) {
     if (!id) continue;
     bannedByRelay.delete(id);
+    cooldownUntil.delete(id);
     tokenCache.delete(id);
     const acct = state.pool?.accounts?.find((a) => a.id === id);
     if (acct) {

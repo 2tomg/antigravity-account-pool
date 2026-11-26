@@ -179,6 +179,15 @@
               </button>
             </div>
 
+            <div class="proxy-global-row proxy-app-row">
+              <label for="proxy-app-select" title="代理 Antigravity 客户端自身的登录/授权/直连请求">客户端</label>
+              <button id="proxy-app-select" class="gselect-trigger conv-select proxy-global-select" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Antigravity 客户端代理" data-value="inherit">
+                <span class="gselect-label">跟随全局代理</span>
+                <svg class="gselect-chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.6 4.4 6 7.8l3.4-3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <span id="proxy-app-status" class="pill pill-conv-count" title="通过 launch.bat 或 launch.ps1 启动 Antigravity 后生效">:24088</span>
+            </div>
+
             <div class="proxy-import-box">
               <div class="proxy-url-row">
                 <input id="proxy-sub-url" type="url" placeholder="订阅链接（支持 Clash / V2Ray）" spellcheck="false" aria-label="代理订阅链接">

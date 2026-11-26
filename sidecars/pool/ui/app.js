@@ -68,6 +68,8 @@ const dom = {
   proxyCoreRestart: el('proxy-core-restart'),
   proxyTestAll: el('proxy-test-all'),
   proxyGlobalSelect: el('proxy-global-select'),
+  proxyAppSelect: el('proxy-app-select'),
+  proxyAppStatus: el('proxy-app-status'),
   proxySubUrl: el('proxy-sub-url'),
   proxyImportFormat: el('proxy-import-format'),
   proxyImportUrlBtn: el('proxy-import-url-btn'),
@@ -510,7 +512,12 @@ function renderHeader(state) {
     (a) => a.isActive || (active.email && a.email.toLowerCase() === active.email.toLowerCase())
   );
 
-  const plan = state.live?.plan || acct?.tier;
+  const useLiveForActive = active.source !== 'relay'
+    && state.live?.email
+    && active.email
+    && state.live.email.toLowerCase() === active.email.toLowerCase();
+
+  const plan = (useLiveForActive ? state.live?.plan : null) || acct?.tier;
   if (plan) {
     dom.activePlan.textContent = plan;
     dom.activePlan.classList.remove('hidden');
@@ -529,7 +536,7 @@ function renderHeader(state) {
   }
 
   // Radial gauge
-  const live = state.live?.headroom?.headroomPct;
+  const live = useLiveForActive ? state.live?.headroom?.headroomPct : null;
   const pct = live !== null && live !== undefined ? live : acct?.quota?.headroomPct;
   const lv = level(pct);
   const circ = 106.81;
@@ -692,7 +699,11 @@ function buildAccountInnerHtml(a, state) {
       <span class="qval">${pct}%</span>
     </div>`;
   };
-  const rows = bar('5 小时', q.fiveHour) + bar('周额度', q.weekly);
+  const rows = (q.fiveHour === null || q.fiveHour === undefined)
+    && (q.weekly === null || q.weekly === undefined)
+    && q.headroomPct !== null && q.headroomPct !== undefined
+    ? bar('模型额度', q.headroomPct)
+    : (bar('5 小时', q.fiveHour) + bar('周额度', q.weekly));
 
   const gemOrder = { 'gemini-5h': 0, 'gemini-weekly': 1 };
   const gem = (q.buckets || [])
@@ -1163,9 +1174,16 @@ function renderProxyCard(state) {
   const globalId = state.globalProxyId || null;
   const gNode = globalId ? nodes.find((n) => n.id === globalId) : null;
   const customAcctCount = (state.accounts || []).filter((a) => a.proxyMode === 'node').length;
+  const appMode = state.appProxyMode || 'inherit';
+  const appId = state.appProxyId || null;
+  const appNode = appMode === 'node' && appId ? nodes.find((n) => n.id === appId) : null;
+  const ap = state.appProxy || null;
 
   if (gNode) {
     dom.proxyBadge.textContent = `全局 · ${gNode.name}`;
+    dom.proxyBadge.className = 'pill pill-proxy-custom';
+  } else if (appNode) {
+    dom.proxyBadge.textContent = `客户端 · ${appNode.name}`;
     dom.proxyBadge.className = 'pill pill-proxy-custom';
   } else if (customAcctCount > 0) {
     dom.proxyBadge.textContent = `${nodes.length} 节点 · 分账号`;
@@ -1195,6 +1213,36 @@ function renderProxyCard(state) {
   if (activeSelect?.trigger !== dom.proxyGlobalSelect && document.activeElement !== dom.proxyGlobalSelect) {
     const label = gNode ? `[${String(gNode.type || '').toUpperCase()}] ${gNode.name}` : '直连（跟随系统/外部代理）';
     setGlassSelectTrigger(dom.proxyGlobalSelect, label, globalId || '');
+  }
+
+  if (dom.proxyAppSelect && activeSelect?.trigger !== dom.proxyAppSelect && document.activeElement !== dom.proxyAppSelect) {
+    const appVal = appMode === 'direct' ? 'direct' : (appNode ? `node:${appNode.id}` : 'inherit');
+    const appLabel = appMode === 'direct'
+      ? '直连（仅代理账号池）'
+      : (appNode
+        ? `[${String(appNode.type || '').toUpperCase()}] ${appNode.name}`
+        : `跟随全局 (${gNode ? gNode.name : '直连'})`);
+    setGlassSelectTrigger(dom.proxyAppSelect, appLabel, appVal);
+  }
+  if (dom.proxyAppStatus) {
+    if (ap?.port) {
+      if (ap.attached) {
+        dom.proxyAppStatus.textContent = `:${ap.port} 已接入`;
+        dom.proxyAppStatus.className = 'pill pill-active';
+        dom.proxyAppStatus.title = `Antigravity 客户端已通过 ${ap.url} 访问外部接口`;
+      } else if (ap.effectiveName) {
+        dom.proxyAppStatus.textContent = `:${ap.port} 待重启接入`;
+        dom.proxyAppStatus.className = 'pill pill-mode-cold';
+        dom.proxyAppStatus.title = '内置客户端代理已就绪；通过 launch.bat 或 launch.ps1 启动 Antigravity 后生效';
+      } else {
+        dom.proxyAppStatus.textContent = `:${ap.port} 直连`;
+        dom.proxyAppStatus.className = 'pill pill-conv-count';
+        dom.proxyAppStatus.title = '当前客户端代理配置为直连';
+      }
+      dom.proxyAppStatus.classList.remove('hidden');
+    } else {
+      dom.proxyAppStatus.classList.add('hidden');
+    }
   }
 
   if (subs.length) {
@@ -1342,13 +1390,20 @@ function stopFastPoll() {
 function startFastPoll() {
   stopFastPoll();
   let ticks = 0;
+  let inFlight = false;
   fastPollTimer = setInterval(async () => {
-    ticks++;
-    const st = await load({ silent: true, slim: true });
-    if ((st && !st.pollProgress?.running) || ticks > 60) {
-      stopFastPoll();
-      await load({ silent: true, slim: false });
-      toast('全部账号额度与权限已刷新', 'ok');
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      ticks++;
+      const st = await load({ silent: true, slim: true });
+      if ((st && !st.pollProgress?.running) || ticks > 150) {
+        stopFastPoll();
+        await load({ silent: true, slim: false });
+        toast('全部账号额度与权限已刷新', 'ok');
+      }
+    } finally {
+      inFlight = false;
     }
   }, 320);
 }
@@ -1472,6 +1527,48 @@ dom.proxyGlobalSelect?.addEventListener('click', () => {
         toast(proxyId ? '已设置全局代理节点' : '已切回直连模式', 'ok');
       } else {
         toast(r.error || '全局代理设置失败', 'error');
+        if (lastState) renderProxyCard(lastState);
+      }
+    },
+  });
+});
+
+dom.proxyAppSelect?.addEventListener('click', () => {
+  const nodes = lastState?.proxies || [];
+  const gNode = lastState?.globalProxyId ? nodes.find((p) => p.id === lastState.globalProxyId) : null;
+  const appMode = lastState?.appProxyMode || 'inherit';
+  const currentVal = appMode === 'direct' ? 'direct' : (appMode === 'node' && lastState?.appProxyId ? `node:${lastState.appProxyId}` : 'inherit');
+  const options = [
+    { value: 'inherit', label: `跟随全局 (${gNode ? gNode.name : '直连'})` },
+    { value: 'direct', label: '直连（仅代理账号池）' },
+    ...nodes.map((n) => ({
+      value: `node:${n.id}`,
+      badge: String(n.type || '').toUpperCase(),
+      label: n.name,
+      meta: n.latencyMs !== null && n.latencyMs !== undefined ? `${n.latencyMs}ms` : '',
+    })),
+  ];
+  openGlassSelect(dom.proxyAppSelect, {
+    options,
+    value: currentVal,
+    onSelect: async (opt) => {
+      let mode = 'inherit';
+      let proxyId = null;
+      if (opt.value === 'direct') mode = 'direct';
+      else if (opt.value.startsWith('node:')) {
+        mode = 'node';
+        proxyId = opt.value.slice(5);
+      }
+      setGlassSelectTrigger(dom.proxyAppSelect, mode === 'node' ? `[${opt.badge}] ${opt.label}` : opt.label, opt.value);
+      dom.proxyAppSelect.disabled = true;
+      const r = await api('/api/proxies/app', { mode, proxyId });
+      dom.proxyAppSelect.disabled = false;
+      if (r.ok && r.state) {
+        reqGen++;
+        render(r.state);
+        toast(mode === 'node' ? '已设置客户端代理节点' : (mode === 'direct' ? '客户端已设为直连' : '客户端已恢复跟随全局代理'), 'ok');
+      } else {
+        toast(r.error || '客户端代理设置失败', 'error');
         if (lastState) renderProxyCard(lastState);
       }
     },
@@ -1886,6 +1983,7 @@ dom.accounts.addEventListener('click', async (ev) => {
     const noteInput = card?.querySelector('.note-input');
     const note = noteInput ? noteInput.value.trim() : '';
     const acct = lastState?.accounts?.find((a) => a.id === id);
+    const prevNote = acct ? acct.note : null;
     if (acct) { acct.note = note || null; renderAccounts(lastState); }
     const r = await api('/api/account', { id, action: 'rename', note });
     if (r.ok && r.state) {
@@ -1893,6 +1991,7 @@ dom.accounts.addEventListener('click', async (ev) => {
       render(r.state);
       toast('备注已更新', 'ok', 2000);
     } else if (!r.ok) {
+      if (acct) { acct.note = prevNote; renderAccounts(lastState); }
       toast(r.error || '备注保存失败', 'error');
     }
     return;
@@ -2210,6 +2309,7 @@ dom.diagBtn.addEventListener('click', async () => {
     ['本机凭据登录', r.backend?.credential?.email || '未读取'],
     ['内置代理引擎', r.proxy?.core?.running ? `mihomo ${r.proxy.core.version || ''} :${r.proxy.core.ctrlPort} (${r.proxy.nodeCount} 节点)` : (r.proxy?.core?.installed ? `已安装 (${r.proxy.nodeCount} 节点)` : '未安装')],
     ['全局 / 独立代理', `${r.proxy?.globalProxyName || '直连'} · 独立覆盖 ${r.proxy?.accountOverrides ?? 0} 个`],
+    ['客户端本地代理', r.relay?.appProxyUrl ? `${r.relay.appProxyUrl} (${r.appProxy?.attached ? '已接入' : '需通过 launch 启动'})` : '未启用'],
     ['Sidecar 启动', fmtAgo(r.startedAt)],
   ];
   dom.diagBody.innerHTML = rows.map(([k, v]) =>
