@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-account-pool",
+  "displayName": "账号池",
+  "description": "在多个 Google 账号之间自动切换 Antigravity 会话：侧栏面板显示每个账号的 5 小时与周额度，任一额度见底时自动换到最空闲的账号，并把被 429 打断的那一轮自动续上。",
+  "version": "1.0.0",
+  "author": {
+    "name": "local"
+  },
+  "suggestedPrompts": [
+    "显示每个账号的剩余额度",
+    "切换到额度最高的账号",
+    "现在账号池的自动切换开着吗"
+  ]
+}

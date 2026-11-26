@@ -1,0 +1,20 @@
+{
+  "account-pool-preflight": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"C:\\Program Files\\nodejs\\node.exe\" hooks\\guard.mjs PreInvocation",
+        "timeout": 12
+      }
+    ]
+  },
+  "account-pool-quota-rescue": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"C:\\Program Files\\nodejs\\node.exe\" hooks\\guard.mjs Stop",
+        "timeout": 12
+      }
+    ]
+  }
+}
