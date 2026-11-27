@@ -1,9 +1,12 @@
 /**
- * React Bits (vanilla WebGL2 / 2D Canvas port — zero external dependencies)
+ * React Bits (vanilla WebGL2 / 2D Canvas / SVG refraction port — zero external dependencies)
  *   1. SpecularButton  (#version 300 es perimeter light shader + glass tint)
  *   2. GlowCursor      (#version 300 es Navier-Stokes thin fluid bloom trail)
  *   3. GradientASCII   (#version 300 es animated horizon ASCII gradient background)
  *   4. ParticleText    (2D Canvas anti-aliased vector particle title)
+ *   5. ReflectiveCard  (#version 300 es metallic brushed studio plate with bevel, warp, softbox sweep, glare & 3D spring tilt)
+ *   6. GlassSurface    (Chromium SVG displacement + RGB chromatic refraction & frosted fallback)
+ *   7. PixelCard       (2D Canvas twinkling pixel matrix with wave reveal, spotlight, glow & click pulse)
  *
  * Exposes window.ReactBits and auto-mounts on DOMContentLoaded.
  */
@@ -2603,6 +2606,1566 @@ void main() {
   }
 
   // ===========================================================================
+  // 5. ReflectiveCard (WebGL2 metallic brushed studio plate + spring 3D tilt)
+  // ===========================================================================
+
+  const RC_THEMES = {
+    dark: {
+      '--rc-base': '#1d1c22',
+      '--rc-shadow': '0 22px 44px -20px rgba(0, 0, 0, 0.8), 0 6px 16px -8px rgba(0, 0, 0, 0.5)',
+      '--rc-ink': '#f4f4f5',
+      '--rc-muted': 'rgba(244, 244, 245, 0.6)',
+      '--rc-tile': 'linear-gradient(180deg, #3a3644 0%, #27242f 100%)',
+      '--rc-tile-edge': 'rgba(255, 255, 255, 0.07)',
+      '--rc-tile-highlight': 'rgba(255, 255, 255, 0.12)',
+      '--rc-tile-shadow': '0 4px 10px -4px rgba(0, 0, 0, 0.7)',
+      '--rc-rim': 'rgba(255, 255, 255, 0.07)',
+      '--rc-rim-highlight': 'rgba(255, 255, 255, 0.1)',
+    },
+    light: {
+      '--rc-base': '#e7e7ea',
+      '--rc-shadow': '0 22px 44px -22px rgba(24, 24, 27, 0.3), 0 6px 16px -10px rgba(24, 24, 27, 0.16)',
+      '--rc-ink': '#18181b',
+      '--rc-muted': 'rgba(24, 24, 27, 0.6)',
+      '--rc-tile': 'linear-gradient(180deg, #ffffff 0%, #f6f6f8 100%)',
+      '--rc-tile-edge': 'rgba(24, 24, 27, 0.08)',
+      '--rc-tile-highlight': 'rgba(255, 255, 255, 1)',
+      '--rc-tile-shadow': '0 4px 10px -5px rgba(24, 24, 27, 0.25)',
+      '--rc-rim': 'rgba(24, 24, 27, 0.08)',
+      '--rc-rim-highlight': 'rgba(255, 255, 255, 0.8)',
+    },
+  };
+
+  const RC_VIEW_DISTANCE = 900;
+  const RC_OVERSCAN = 1.2;
+  const RC_INTRO_MS = 1400;
+
+  const RC_VERTEX = `#version 300 es
+in vec2 aPosition;
+out vec2 vUv;
+void main() {
+  vUv = aPosition * 0.5 + 0.5;
+  gl_Position = vec4(aPosition, 0.0, 1.0);
+}`;
+
+  const RC_PLATE = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uEnv;
+uniform vec2 uEnvSize;
+uniform vec2 uSize;
+uniform float uRadius;
+uniform float uScale;
+uniform mat3 uRotate;
+uniform float uCapture;
+uniform float uBlur;
+uniform float uRough;
+uniform float uMetal;
+uniform vec3 uTint;
+uniform float uGray;
+uniform float uWarp;
+uniform float uWarpScale;
+uniform float uShine;
+uniform float uBevel;
+uniform float uGlare;
+uniform vec2 uPointer;
+uniform float uTheme;
+
+const float VIEW = ${RC_VIEW_DISTANCE.toFixed(1)};
+const float OVERSCAN = ${RC_OVERSCAN.toFixed(2)};
+const float CONTENT = 46.0;
+
+float hash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 hash2(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.103, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy) * 2.0 - 1.0;
+}
+
+vec3 gradientNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  vec2 ga = hash2(i);
+  vec2 gb = hash2(i + vec2(1.0, 0.0));
+  vec2 gc = hash2(i + vec2(0.0, 1.0));
+  vec2 gd = hash2(i + vec2(1.0, 1.0));
+  float va = dot(ga, f);
+  float vb = dot(gb, f - vec2(1.0, 0.0));
+  float vc = dot(gc, f - vec2(0.0, 1.0));
+  float vd = dot(gd, f - vec2(1.0, 1.0));
+  float k = va - vb - vc + vd;
+  float value = va + u.x * (vb - va) + u.y * (vc - va) + u.x * u.y * k;
+  vec2 slope = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd) + du * (u.yx * k + vec2(vb, vc) - va);
+  return vec3(value, slope);
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float erf(float x) {
+  float x2 = x * x;
+  return sign(x) * sqrt(1.0 - exp(-x2 * (1.2732395 + 0.147 * x2) / (1.0 + 0.147 * x2)));
+}
+
+float band(float x, float halfWidth, float sigma) {
+  float s = 1.4142136 * max(sigma, 0.0001);
+  return 0.5 * (erf((x + halfWidth) / s) - erf((x - halfWidth) / s));
+}
+
+float strip(vec2 q, vec2 center, vec2 dir, float halfWidth, vec2 sigma) {
+  vec2 normal = vec2(-dir.y, dir.x);
+  return band(dot(q - center, normal), halfWidth, length(sigma * normal));
+}
+
+const vec2 SWEEP = vec2(0.5, 0.86);
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+float softbox(vec2 q, vec2 sigma) {
+  float key = strip(q, vec2(-0.1, -0.16), normalize(SWEEP), 0.022, sigma + 0.018);
+  float top = band(q.y + 0.6, 0.12, sigma.y + 0.05);
+  float side = band(q.x - 0.46, 0.05, sigma.x + 0.05);
+  return key + top * 0.8 + side * 0.35;
+}
+
+float room(vec2 q, vec2 sigma) {
+  float fall = smoothstep(-0.55, 0.5, q.y);
+  float flag = strip(q, vec2(0.24, -0.02), normalize(SWEEP), 0.09, sigma + 0.08);
+  return mix(0.85, 0.12, fall) * (1.0 - 0.6 * flag);
+}
+
+vec4 sampleEnv(vec2 uv) {
+  vec2 st = uv * uEnvSize - 0.5;
+  vec2 i = floor(st);
+  vec2 f = st - i;
+  vec2 f2 = f * f;
+  vec2 f3 = f2 * f;
+  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+  vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+  vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+  vec2 w3 = f3 / 6.0;
+  vec2 g0 = w0 + w1;
+  vec2 g1 = w2 + w3;
+  vec2 c0 = (i + 0.5 + w1 / g0 - 1.0) / uEnvSize;
+  vec2 c1 = (i + 0.5 + w3 / g1 + 1.0) / uEnvSize;
+  vec4 a = texture(uEnv, c0) * g0.x + texture(uEnv, vec2(c1.x, c0.y)) * g1.x;
+  vec4 b = texture(uEnv, vec2(c0.x, c1.y)) * g0.x + texture(uEnv, c1) * g1.x;
+  return a * g0.y + b * g1.y;
+}
+
+vec3 toLinear(vec3 c) {
+  return pow(max(c, 0.0), vec3(2.2));
+}
+
+void main() {
+  vec2 p = vec2(vUv.x - 0.5, 0.5 - vUv.y) * uSize;
+  vec2 halfSize = uSize * 0.5;
+  float r = min(uRadius, min(halfSize.x, halfSize.y));
+  vec2 corner = abs(p) - halfSize + r;
+  vec2 side = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+  float d;
+  vec2 outward;
+  if (corner.x > 0.0 && corner.y > 0.0) {
+    d = length(corner) - r;
+    outward = normalize(corner) * side;
+  } else if (corner.x > corner.y) {
+    d = corner.x - r;
+    outward = vec2(side.x, 0.0);
+  } else {
+    d = corner.y - r;
+    outward = vec2(0.0, side.y);
+  }
+  float coverage = clamp(0.5 - d * uScale, 0.0, 1.0);
+
+  float chamferWidth = min(uBevel, max(r, 1.0));
+  float chamfer = chamferWidth > 0.01 ? 1.0 - smoothstep(0.0, chamferWidth, -d) : 0.0;
+  vec2 slope = outward * chamfer;
+
+  vec2 wp = p / (220.0 * uWarpScale);
+  vec3 w1 = gradientNoise(wp);
+  vec3 w2 = gradientNoise(wp * 2.07 + 13.7);
+  vec2 ripple = (w1.yz + w2.yz * 0.5) * uWarp;
+  slope += ripple * 0.008;
+
+  float grain = valueNoise(vec2(p.x * 0.008, p.y * 0.55)) * 0.45 + valueNoise(vec2(p.x * 0.019 + 3.7, p.y * 0.23)) * 0.35 + valueNoise(vec2(p.x * 0.004 + 9.2, p.y * 0.09)) * 0.2;
+  float brush = uRough * uRough;
+  slope.y += (grain - 0.5) * brush * 0.004;
+
+  vec3 normal = uRotate * normalize(vec3(slope, 1.0));
+  vec3 position = uRotate * vec3(p, 0.0);
+  vec3 view = normalize(position - vec3(0.0, 0.0, VIEW));
+  vec3 bounce = reflect(view, normal);
+  vec2 q = bounce.xy / max(bounce.z, 0.2);
+
+  vec2 footprint = fwidth(q);
+  vec2 sigma = sqrt(vec2(uBlur / VIEW) * vec2(uBlur / VIEW) + footprint * footprint * 0.5);
+  sigma += vec2(0.004, 0.05) * uRough;
+
+  vec2 shift = clamp((q - p / VIEW) * CONTENT + ripple * 10.0, -uSize, uSize);
+  vec2 cp = (p + shift) / (uSize * OVERSCAN);
+  vec4 reflected = uCapture > 0.0 ? sampleEnv(vec2(0.5 + cp.x, 0.5 - cp.y)) : vec4(0.0, 0.0, 0.0, 1.0);
+  vec3 captured = toLinear(reflected.rgb) * (0.5 / max(pow(reflected.a, 2.2), 0.02));
+  captured = mix(vec3(dot(captured, LUMA)), captured, 1.0 - uGray);
+  captured = pow(max(captured * 1.2, 0.0), vec3(mix(2.0, 1.5, uTheme)));
+
+  vec3 scene = mix(vec3(room(q, sigma)), captured, uCapture * (1.0 - chamfer) * mix(1.0, 0.6, uTheme));
+  scene *= 1.0 + (grain - 0.5) * brush * 0.3;
+
+  vec2 toPointer = (uPointer - p) / (120.0 + uBlur * 4.0);
+  vec2 spread = toPointer * vec2(1.0, 1.0 / (1.0 + 2.5 * uRough));
+  float reach = dot(spread, spread);
+  float glint = max(1.0 + 3.0 * dot(slope, toPointer), 0.0);
+  float glare = (exp(-reach * 1.6) + exp(-reach * 0.35) * 0.15) * glint * uGlare * (1.0 + 0.8 * (grain - 0.5) * brush);
+  float highlight = (softbox(q, sigma) * uShine + glare) * mix(0.4, 1.0, uMetal);
+
+  vec3 dark = vec3(0.005, 0.005, 0.006) + uTint * (scene * 0.05 * uMetal + highlight * 0.36);
+  vec3 light = uTint * (vec3(0.83, 0.83, 0.85) * (1.0 - 0.45 * uMetal * (1.0 - clamp(scene, 0.0, 1.0))) + highlight * 0.35);
+  vec3 color = mix(dark, light, uTheme);
+  color = min(color, 0.7) + 0.3 * (1.0 - exp(-max(color - 0.7, 0.0) / 0.3));
+  color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+
+  color += (hash(gl_FragCoord.xy) - 0.5) / 255.0;
+  color = clamp(color, 0.0, 1.0);
+  fragColor = vec4(color * coverage, coverage);
+}`;
+
+  const rcParseColor = (value) => {
+    const text = String(value || '').trim();
+    const hex = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+    if (hex) {
+      const full = hex[1].length === 3 ? hex[1].replace(/./g, (d) => d + d) : hex[1];
+      return [0, 2, 4].map((idx) => parseInt(full.slice(idx, idx + 2), 16) / 255);
+    }
+    const rgb = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(text);
+    if (rgb) return [rgb[1], rgb[2], rgb[3]].map((ch) => clamp(parseFloat(ch) / 255, 0, 1));
+    return [1, 1, 1];
+  };
+
+  const rcLinearColor = (value) => rcParseColor(value).map((c) => Math.pow(c, 2.2));
+
+  function createReflectiveRenderer(canvas) {
+    const gl = canvas.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'default',
+    });
+    if (!gl) return null;
+
+    const plateProgram = linkProgram(gl, RC_VERTEX, RC_PLATE, { 0: 'aPosition' });
+    if (!plateProgram) return null;
+
+    const dummyTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, dummyTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+
+    const rotation = new Float32Array(9);
+
+    const renderPlate = ({ width, height, rotateX, rotateY, glare, pointerX, pointerY, settings }) => {
+      if (gl.isContextLost()) return;
+      const cx = Math.cos(rotateX);
+      const sx = Math.sin(rotateX);
+      const cy = Math.cos(rotateY);
+      const sy = Math.sin(rotateY);
+      rotation.set([cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy]);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.useProgram(plateProgram.program);
+      gl.bindVertexArray(vao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, dummyTex);
+
+      const u = plateProgram.uniforms;
+      gl.uniform1i(u.uEnv, 0);
+      gl.uniform2f(u.uEnvSize, 1, 1);
+      gl.uniform2f(u.uSize, width, height);
+      gl.uniform1f(u.uRadius, settings.radius);
+      gl.uniform1f(u.uScale, canvas.width / Math.max(1, width));
+      gl.uniformMatrix3fv(u.uRotate, false, rotation);
+      gl.uniform1f(u.uCapture, 0);
+      gl.uniform1f(u.uBlur, settings.blurStrength);
+      gl.uniform1f(u.uRough, settings.roughness);
+      gl.uniform1f(u.uMetal, settings.metalness);
+      gl.uniform3fv(u.uTint, settings.tint);
+      gl.uniform1f(u.uGray, settings.grayscale);
+      gl.uniform1f(u.uWarp, settings.warp);
+      gl.uniform1f(u.uWarpScale, settings.warpScale);
+      gl.uniform1f(u.uShine, settings.shine);
+      gl.uniform1f(u.uBevel, settings.bevel);
+      gl.uniform1f(u.uGlare, glare);
+      gl.uniform2f(u.uPointer, pointerX, pointerY);
+      gl.uniform1f(u.uTheme, settings.theme);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+
+    const dispose = () => {
+      if (gl.isContextLost()) return;
+      gl.deleteTexture(dummyTex);
+      gl.deleteBuffer(buffer);
+      gl.deleteVertexArray(vao);
+      gl.deleteProgram(plateProgram.program);
+    };
+
+    return { renderPlate, dispose };
+  }
+
+  function mountReflectiveCard(root, options = {}) {
+    if (!root) return null;
+    if (root._rbReflectiveCard) return root._rbReflectiveCard;
+
+    const body = root.querySelector('.reflective-card__body');
+    const canvas = root.querySelector('.reflective-card__canvas');
+    if (!body || !canvas) return null;
+
+    const darkTint = options.tint ?? '#7c3aed';
+    const lightTint = options.lightTint ?? '#e4dcff';
+    const settings = {
+      tint: rcLinearColor(getTheme() === 'light' ? lightTint : darkTint),
+      metalness: clamp(options.metalness ?? 0.8, 0, 1),
+      roughness: clamp(options.roughness ?? 0.3, 0, 1),
+      blurStrength: clamp(options.blurStrength ?? 6, 0, 40),
+      grayscale: clamp(options.grayscale ?? 1, 0, 1),
+      warp: clamp(options.warp ?? 0.6, 0, 2),
+      warpScale: clamp(options.warpScale ?? 1, 0.2, 4),
+      shine: clamp(options.shine ?? 1, 0, 3),
+      bevel: clamp(options.bevel ?? 2.5, 0, 16),
+      glare: clamp(options.glare ?? 0.5, 0, 1),
+      enableTilt: options.enableTilt !== false,
+      tiltStrength: clamp(options.tiltStrength ?? 6, 0, 30),
+      radius: Math.max(0, options.radius ?? 16),
+      theme: getTheme() === 'light' ? 1 : 0,
+      intro: options.intro !== false,
+    };
+
+    const applyThemeVars = (isLight) => {
+      const palette = isLight ? 'light' : 'dark';
+      const vars = RC_THEMES[palette];
+      for (const [k, v] of Object.entries(vars)) {
+        root.style.setProperty(k, v);
+      }
+      settings.theme = isLight ? 1 : 0;
+      settings.tint = rcLinearColor(isLight ? lightTint : darkTint);
+    };
+
+    root.style.setProperty('--rc-radius', `${settings.radius}px`);
+    if (options.width !== undefined) {
+      root.style.setProperty('--rc-width', typeof options.width === 'number' ? `${options.width}px` : options.width);
+    }
+    if (options.height !== undefined) {
+      root.style.setProperty('--rc-height', typeof options.height === 'number' ? `${options.height}px` : options.height);
+    }
+    if (options.statusColor !== undefined) {
+      root.style.setProperty('--rc-status', options.statusColor);
+    }
+    applyThemeVars(getTheme() === 'light');
+
+    const reduced = prefersReducedMotion();
+    if (settings.intro && !reduced) {
+      root.style.setProperty('--rc-presence', '0');
+      root.style.setProperty('--rc-lift', '14px');
+    }
+
+    let renderer = createReflectiveRenderer(canvas);
+    const x = { p: 0, v: 0, target: 0 };
+    const y = { p: 0, v: 0, target: 0 };
+    const light = { p: 0, target: 0 };
+    const pointer = { x: 0, y: 0 };
+    const size = { width: body.offsetWidth || 320, height: body.offsetHeight || 110, scale: 1 };
+
+    let presence = 1;
+    let presenceStart = 0;
+    let slowUntil = 0;
+    let touchId = null;
+    let raf = 0;
+    let last = 0;
+    let visible = true;
+    let pageVisible = document.visibilityState !== 'hidden';
+    let lost = false;
+    let destroyed = false;
+    let resizePending = false;
+
+    const write = () => {
+      const effTilt = root.classList.contains('is-expanded')
+        ? Math.min(settings.tiltStrength, 2.5)
+        : settings.tiltStrength;
+      const angle = settings.enableTilt && !reduced ? effTilt : 0;
+      const st = root.style;
+      st.setProperty('--rc-rotate-x', `${(y.p * angle).toFixed(3)}deg`);
+      st.setProperty('--rc-rotate-y', `${(-x.p * angle).toFixed(3)}deg`);
+      const eased = 1 - Math.pow(1 - presence, 3);
+      st.setProperty('--rc-presence', eased.toFixed(4));
+      st.setProperty('--rc-lift', `${((1 - eased) * 14).toFixed(2)}px`);
+    };
+
+    const applyResize = () => {
+      size.width = body.offsetWidth || size.width;
+      size.height = body.offsetHeight || size.height;
+      size.scale = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.round(size.width * size.scale));
+      const h = Math.max(1, Math.round(size.height * size.scale));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+    };
+
+    const wake = () => {
+      if (destroyed || raf || lost || !visible || !pageVisible) return;
+      last = performance.now();
+      raf = requestAnimationFrame(frame);
+    };
+
+    const resize = () => {
+      resizePending = true;
+      wake();
+    };
+
+    const frame = (now) => {
+      raf = 0;
+      if (destroyed || lost) return;
+      if (resizePending) {
+        resizePending = false;
+        applyResize();
+      }
+      const dt = Math.min(0.05, (now - last) / 1000 || 0);
+      last = now;
+      const slow = now < slowUntil;
+      const stiffness = slow ? 24 : 120;
+      const damping = slow ? 9 : 16;
+      const steps = Math.max(1, Math.ceil(dt / (1 / 120)));
+      const h = dt / steps;
+      for (let i = 0; i < steps; i++) {
+        for (const axis of [x, y]) {
+          axis.v += (stiffness * (axis.target - axis.p) - damping * axis.v) * h;
+          axis.p += axis.v * h;
+        }
+      }
+      const tau = light.target > light.p ? 0.18 : slow ? 0.9 : 0.45;
+      light.p += (light.target - light.p) * (1 - Math.exp(-dt / tau));
+      if (presence < 1) presence = clamp((now - presenceStart) / 650, 0, 1);
+
+      const moving =
+        Math.abs(x.target - x.p) > 0.0005 ||
+        Math.abs(y.target - y.p) > 0.0005 ||
+        Math.abs(x.v) > 0.0005 ||
+        Math.abs(y.v) > 0.0005 ||
+        Math.abs(light.target - light.p) > 0.002 ||
+        presence < 1;
+      if (!moving) {
+        x.p = x.target;
+        y.p = y.target;
+        x.v = 0;
+        y.v = 0;
+        light.p = light.target;
+      }
+      write();
+
+      if (renderer) {
+        const effTilt = root.classList.contains('is-expanded')
+          ? Math.min(settings.tiltStrength, 2.5)
+          : settings.tiltStrength;
+        const angle = (settings.enableTilt && !reduced ? effTilt : 0) * (Math.PI / 180);
+        renderer.renderPlate({
+          width: size.width,
+          height: size.height,
+          rotateX: y.p * angle,
+          rotateY: -x.p * angle,
+          glare: settings.glare * light.p,
+          pointerX: pointer.x,
+          pointerY: pointer.y,
+          settings,
+        });
+      }
+
+      if (moving && visible && pageVisible) raf = requestAnimationFrame(frame);
+    };
+
+    const aim = (nx, ny, on = true) => {
+      x.target = clamp(nx, -1, 1);
+      y.target = clamp(ny, -1, 1);
+      light.target = on ? 1 : 0;
+      slowUntil = 0;
+      wake();
+    };
+
+    const aimAt = (event) => {
+      const rect = root.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((event.clientY - rect.top) / rect.height) * 2 - 1;
+      pointer.x = nx * size.width * 0.5;
+      pointer.y = ny * size.height * 0.5;
+      aim(nx, ny);
+    };
+
+    const release = () => aim(0, 0, false);
+
+    const onEnter = (event) => {
+      if (event.pointerType === 'mouse') aimAt(event);
+    };
+    const onMove = (event) => {
+      if (event.pointerType === 'mouse' || event.pointerId === touchId) aimAt(event);
+    };
+    const onLeave = (event) => {
+      if (event.pointerType === 'mouse') release();
+    };
+    const onDown = (event) => {
+      if (event.pointerType === 'mouse') return;
+      touchId = event.pointerId;
+      aimAt(event);
+    };
+    const onUp = (event) => {
+      if (event.pointerId !== touchId) return;
+      touchId = null;
+      release();
+    };
+
+    root.addEventListener('pointerenter', onEnter);
+    root.addEventListener('pointermove', onMove);
+    root.addEventListener('pointerleave', onLeave);
+    root.addEventListener('pointerdown', onDown);
+    root.addEventListener('pointerup', onUp);
+    root.addEventListener('pointercancel', onUp);
+
+    const onLost = (event) => {
+      event.preventDefault();
+      lost = true;
+      cancelAnimationFrame(raf);
+      raf = 0;
+    };
+    const onRestored = () => {
+      if (destroyed) return;
+      lost = false;
+      renderer?.dispose?.();
+      renderer = createReflectiveRenderer(canvas);
+      resizePending = true;
+      wake();
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
+
+    const resizeObserver = new ResizeObserver(() => resize());
+    resizeObserver.observe(body);
+    resize();
+
+    const intersection = new IntersectionObserver((entries) => {
+      visible = entries.some((entry) => entry.isIntersecting);
+      wake();
+    });
+    intersection.observe(root);
+
+    const onVisibility = () => {
+      pageVisible = document.visibilityState !== 'hidden';
+      wake();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    if (settings.intro && !reduced) {
+      x.p = 0.62;
+      y.p = -0.55;
+      light.p = 1;
+      pointer.x = 0.62 * size.width * 0.5;
+      pointer.y = -0.55 * size.height * 0.5;
+      presence = 0;
+      presenceStart = performance.now();
+      slowUntil = performance.now() + RC_INTRO_MS;
+    }
+    write();
+    wake();
+
+    const handle = {
+      refreshTheme(isLight) {
+        applyThemeVars(Boolean(isLight));
+        resizePending = true;
+        wake();
+      },
+      destroy() {
+        destroyed = true;
+        cancelAnimationFrame(raf);
+        raf = 0;
+        resizeObserver.disconnect();
+        intersection.disconnect();
+        document.removeEventListener('visibilitychange', onVisibility);
+        root.removeEventListener('pointerenter', onEnter);
+        root.removeEventListener('pointermove', onMove);
+        root.removeEventListener('pointerleave', onLeave);
+        root.removeEventListener('pointerdown', onDown);
+        root.removeEventListener('pointerup', onUp);
+        root.removeEventListener('pointercancel', onUp);
+        canvas.removeEventListener('webglcontextlost', onLost);
+        canvas.removeEventListener('webglcontextrestored', onRestored);
+        renderer?.dispose?.();
+        renderer = null;
+        delete root._rbReflectiveCard;
+      },
+    };
+    root._rbReflectiveCard = handle;
+    return handle;
+  }
+
+  // ===========================================================================
+  // 6. GlassSurface (Chromium SVG displacement + RGB chromatic refraction)
+  // ===========================================================================
+
+  const glassHandles = new Set();
+  let gsUid = 0;
+  let cachedSvgSupport = null;
+
+  function supportsSvgBackdropFilter() {
+    if (cachedSvgSupport !== null) return cachedSvgSupport;
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      cachedSvgSupport = false;
+      return false;
+    }
+    const ua = navigator.userAgent || '';
+    const isWebkit = /Safari/.test(ua) && !/Chrome|Chromium|Edg/.test(ua);
+    const isFirefox = /Firefox/.test(ua);
+    if (isWebkit || isFirefox) {
+      cachedSvgSupport = false;
+      return false;
+    }
+    const probe = document.createElement('div');
+    probe.style.backdropFilter = 'url(#rb-glass-probe)';
+    cachedSvgSupport = probe.style.backdropFilter !== '';
+    return cachedSvgSupport;
+  }
+
+  const gsSvgEl = (tag, attrs = {}) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  };
+
+  function mountGlassSurface(el, options = {}) {
+    if (!el) return null;
+    if (el._rbGlassSurface) return el._rbGlassSurface;
+
+    const id = ++gsUid;
+    const filterId = `rb-glass-filter-${id}`;
+    const redGradId = `rb-glass-red-${id}`;
+    const blueGradId = `rb-glass-blue-${id}`;
+    const softId = `rb-glass-soft-${id}`;
+
+    const borderRadius = Math.max(0, Number(options.borderRadius ?? 16));
+    const borderWidth = clamp(Number(options.borderWidth ?? 0.07), 0.01, 0.45);
+    const brightness = clamp(Number(options.brightness ?? 50), 0, 100);
+    const opacity = clamp(Number(options.opacity ?? 0.93), 0, 1);
+    const blur = clamp(Number(options.blur ?? 10), 0, 40);
+    const displace = clamp(Number(options.displace ?? 0.5), 0, 10);
+    const backgroundOpacity = clamp(Number(options.backgroundOpacity ?? 0.14), 0, 1);
+    const lightBackgroundOpacity = clamp(Number(options.lightBackgroundOpacity ?? 0.32), 0, 1);
+    const saturation = clamp(Number(options.saturation ?? 1.4), 0, 3);
+    const distortionScale = Number.isFinite(Number(options.distortionScale)) ? Number(options.distortionScale) : -140;
+    const redOffset = Number(options.redOffset ?? 0);
+    const greenOffset = Number(options.greenOffset ?? 9);
+    const blueOffset = Number(options.blueOffset ?? 18);
+    const xChannel = options.xChannel || 'R';
+    const yChannel = options.yChannel || 'G';
+    const mixBlendMode = options.mixBlendMode || 'difference';
+    const refraction = options.refraction !== false;
+
+    const useSvg = Boolean(refraction && supportsSvgBackdropFilter());
+    el.classList.add('rb-glass-surface', useSvg ? 'rb-glass-surface--svg' : 'rb-glass-surface--fallback');
+
+    const applyTheme = (isLight) => {
+      el.style.setProperty('--rb-glass-frost', String(isLight ? lightBackgroundOpacity : backgroundOpacity));
+    };
+    applyTheme(getTheme() === 'light');
+    el.style.setProperty('--rb-glass-saturation', String(saturation));
+    el.style.setProperty('--rb-filter-id', `url(#${filterId})`);
+
+    const injected = [];
+    let resizeObserver = null;
+    let feImage = null;
+    let lastMapKey = '';
+
+    const updateMap = () => {
+      if (!useSvg || !feImage) return;
+      const rect = el.getBoundingClientRect();
+      const actualWidth = rect.width || el.offsetWidth || 0;
+      const actualHeight = rect.height || el.offsetHeight || 0;
+      if (actualWidth < 2 || actualHeight < 2) return;
+
+      const key = `${Math.round(actualWidth)}x${Math.round(actualHeight)}`;
+      if (key === lastMapKey) return;
+      lastMapKey = key;
+
+      const rx = Math.min(borderRadius, actualWidth * 0.5, actualHeight * 0.5);
+      const edgeSize = Math.min(actualWidth, actualHeight) * (borderWidth * 0.5);
+      const innerW = Math.max(1, actualWidth - edgeSize * 2);
+      const innerH = Math.max(1, actualHeight - edgeSize * 2);
+      const innerRx = Math.max(0, rx - edgeSize * 0.5);
+
+      const svgContent = [
+        `<svg width="${actualWidth}" height="${actualHeight}" viewBox="0 0 ${actualWidth} ${actualHeight}" xmlns="http://www.w3.org/2000/svg">`,
+        '<defs>',
+        `<linearGradient id="${redGradId}" x1="100%" y1="0%" x2="0%" y2="0%"><stop offset="0%" stop-color="#0000"/><stop offset="100%" stop-color="red"/></linearGradient>`,
+        `<linearGradient id="${blueGradId}" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#0000"/><stop offset="100%" stop-color="blue"/></linearGradient>`,
+        `<filter id="${softId}" filterUnits="userSpaceOnUse" x="0" y="0" width="${actualWidth}" height="${actualHeight}" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="${blur}"/></filter>`,
+        '</defs>',
+        `<rect x="0" y="0" width="${actualWidth}" height="${actualHeight}" fill="black"/>`,
+        `<rect x="0" y="0" width="${actualWidth}" height="${actualHeight}" rx="${rx}" fill="url(#${redGradId})"/>`,
+        `<rect x="0" y="0" width="${actualWidth}" height="${actualHeight}" rx="${rx}" fill="url(#${blueGradId})" style="mix-blend-mode:${mixBlendMode}"/>`,
+        `<rect x="${edgeSize}" y="${edgeSize}" width="${innerW}" height="${innerH}" rx="${innerRx}" fill="hsl(0 0% ${brightness}% / ${opacity})" filter="url(#${softId})"/>`,
+        '</svg>',
+      ].join('');
+
+      feImage.setAttribute('href', `data:image/svg+xml,${encodeURIComponent(svgContent)}`);
+    };
+
+    const sheen = document.createElement('span');
+    sheen.className = 'rb-glass-surface__sheen';
+    sheen.setAttribute('aria-hidden', 'true');
+    el.prepend(sheen);
+    injected.push(sheen);
+
+    if (useSvg) {
+      const svg = gsSvgEl('svg', {
+        class: 'rb-glass-surface__filter',
+        'aria-hidden': 'true',
+      });
+      const defs = gsSvgEl('defs');
+      const filter = gsSvgEl('filter', {
+        id: filterId,
+        'color-interpolation-filters': 'sRGB',
+        x: '0%',
+        y: '0%',
+        width: '100%',
+        height: '100%',
+      });
+
+      feImage = gsSvgEl('feImage', {
+        x: '0',
+        y: '0',
+        width: '100%',
+        height: '100%',
+        preserveAspectRatio: 'none',
+        result: 'map',
+      });
+      filter.appendChild(feImage);
+
+      const channels = [
+        { offset: redOffset, res: 'dispRed', out: 'red', mat: '1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0' },
+        { offset: greenOffset, res: 'dispGreen', out: 'green', mat: '0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0' },
+        { offset: blueOffset, res: 'dispBlue', out: 'blue', mat: '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0' },
+      ];
+      for (const ch of channels) {
+        filter.appendChild(gsSvgEl('feDisplacementMap', {
+          in: 'SourceGraphic',
+          in2: 'map',
+          scale: String(distortionScale + ch.offset),
+          xChannelSelector: xChannel,
+          yChannelSelector: yChannel,
+          result: ch.res,
+        }));
+        filter.appendChild(gsSvgEl('feColorMatrix', {
+          in: ch.res,
+          type: 'matrix',
+          values: ch.mat,
+          result: ch.out,
+        }));
+      }
+      filter.appendChild(gsSvgEl('feBlend', { in: 'red', in2: 'green', mode: 'screen', result: 'rg' }));
+      filter.appendChild(gsSvgEl('feBlend', { in: 'rg', in2: 'blue', mode: 'screen', result: 'output' }));
+      filter.appendChild(gsSvgEl('feGaussianBlur', { in: 'output', stdDeviation: String(displace) }));
+
+      defs.appendChild(filter);
+      svg.appendChild(defs);
+      el.prepend(svg);
+      injected.push(svg);
+
+      updateMap();
+      if (window.ResizeObserver) {
+        resizeObserver = new ResizeObserver(() => updateMap());
+        resizeObserver.observe(el);
+      }
+    } else {
+      const rim = document.createElement('span');
+      rim.className = 'rb-glass-surface__rim';
+      rim.setAttribute('aria-hidden', 'true');
+      el.prepend(rim);
+      injected.push(rim);
+    }
+
+    const handle = {
+      el,
+      refreshTheme(isLight) {
+        applyTheme(Boolean(isLight));
+      },
+      update() {
+        lastMapKey = '';
+        updateMap();
+      },
+      destroy() {
+        resizeObserver?.disconnect();
+        resizeObserver = null;
+        for (const node of injected) node.remove();
+        el.classList.remove('rb-glass-surface--svg', 'rb-glass-surface--fallback');
+        el.style.removeProperty('--rb-glass-frost');
+        el.style.removeProperty('--rb-glass-saturation');
+        el.style.removeProperty('--rb-filter-id');
+        delete el._rbGlassSurface;
+        glassHandles.delete(handle);
+      },
+    };
+
+    el._rbGlassSurface = handle;
+    glassHandles.add(handle);
+    return handle;
+  }
+
+  function unmountGlassSurfaces(root = document) {
+    if (!root) return;
+    if (root._rbGlassSurface) root._rbGlassSurface.destroy();
+    if (root.querySelectorAll) {
+      root.querySelectorAll('[data-rb-glass="1"]').forEach((node) => {
+        node._rbGlassSurface?.destroy();
+      });
+    }
+  }
+
+  function mountGlassSurfaces(root = document) {
+    for (const h of [...glassHandles]) {
+      if (!h.el?.isConnected) h.destroy();
+    }
+    if (!root) return [];
+
+    const numAttr = (node, attr, fallback) => {
+      const raw = node.getAttribute(attr);
+      if (raw === null || raw === '') return fallback;
+      const val = Number(raw);
+      return Number.isFinite(val) ? val : fallback;
+    };
+
+    const targets = [];
+    if (root.matches?.('[data-rb-glass="1"]')) targets.push(root);
+    if (root.querySelectorAll) {
+      root.querySelectorAll('[data-rb-glass="1"]').forEach((node) => targets.push(node));
+    }
+
+    const res = [];
+    for (const node of targets) {
+      const h = mountGlassSurface(node, {
+        borderRadius: numAttr(node, 'data-gs-radius', 16),
+        borderWidth: numAttr(node, 'data-gs-border-width', 0.07),
+        brightness: numAttr(node, 'data-gs-brightness', 50),
+        opacity: numAttr(node, 'data-gs-opacity', 0.93),
+        blur: numAttr(node, 'data-gs-blur', 10),
+        displace: numAttr(node, 'data-gs-displace', 0.5),
+        backgroundOpacity: numAttr(node, 'data-gs-bg-opacity', 0.14),
+        lightBackgroundOpacity: numAttr(node, 'data-gs-light-bg-opacity', 0.32),
+        saturation: numAttr(node, 'data-gs-saturation', 1.4),
+        distortionScale: numAttr(node, 'data-gs-distortion', -140),
+        redOffset: numAttr(node, 'data-gs-red', 0),
+        greenOffset: numAttr(node, 'data-gs-green', 9),
+        blueOffset: numAttr(node, 'data-gs-blue', 18),
+        xChannel: node.getAttribute('data-gs-x-channel') || 'R',
+        yChannel: node.getAttribute('data-gs-y-channel') || 'G',
+        mixBlendMode: node.getAttribute('data-gs-blend') || 'difference',
+        refraction: node.getAttribute('data-gs-refraction') !== 'false',
+      });
+      if (h) res.push(h);
+    }
+    return res;
+  }
+
+  // ===========================================================================
+  // 7. PixelCard (2D Canvas twinkling pixel matrix + wave reveal & spotlight)
+  // ===========================================================================
+
+  const pixelHandles = new Set();
+
+  const PC_VARIANTS = {
+    default: {
+      gap: 5,
+      speed: 35,
+      colors: { dark: ['#f8fafc', '#f1f5f9', '#cbd5e1'], light: ['#18181b', '#52525b', '#a1a1aa'] },
+      glow: { dark: '#cbd5e1', light: '#71717a' },
+      noFocus: false,
+    },
+    blue: {
+      gap: 10,
+      speed: 25,
+      colors: { dark: ['#e0f2fe', '#7dd3fc', '#0ea5e9'], light: ['#0c4a6e', '#0369a1', '#0284c7'] },
+      glow: { dark: '#0ea5e9', light: '#0284c7' },
+      noFocus: false,
+    },
+    yellow: {
+      gap: 3,
+      speed: 20,
+      colors: { dark: ['#fef08a', '#fde047', '#eab308'], light: ['#713f12', '#a16207', '#ca8a04'] },
+      glow: { dark: '#eab308', light: '#ca8a04' },
+      noFocus: false,
+    },
+    pink: {
+      gap: 6,
+      speed: 80,
+      colors: { dark: ['#fecdd3', '#fda4af', '#e11d48'], light: ['#831843', '#be123c', '#e11d48'] },
+      glow: { dark: '#e11d48', light: '#be123c' },
+      noFocus: true,
+    },
+  };
+
+  const PC_SHAPES = { square: 0, circle: 1, diamond: 2 };
+  const PC_TRIGGERS = ['hover', 'click', 'always'];
+  const PC_APPEAR = 0.26;
+  const PC_EXIT = 0.22;
+
+  const pcSmoothstep = (edge0, edge1, value) => {
+    const t = clamp((value - edge0) / (edge1 - edge0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  const pcEaseOutBack = (t) => {
+    const c = 1.9;
+    const u = t - 1;
+    return 1 + (c + 1) * u * u * u + c * u * u;
+  };
+
+  const pcToList = (value) =>
+    (Array.isArray(value) ? value : String(value ?? '').split(','))
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+  const pcToRgb = (color) => {
+    const ctx = getSharedProbeCtx();
+    if (!ctx) return [255, 255, 255];
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = '#fff';
+    ctx.fillStyle = String(color || '#fff');
+    ctx.fillRect(0, 0, 1, 1);
+    const data = ctx.getImageData(0, 0, 1, 1).data;
+    return [data[0], data[1], data[2]];
+  };
+
+  function mountPixelCard(container, options = {}) {
+    if (!container) return null;
+    if (container._rbPixelCard) return container._rbPixelCard;
+
+    let canvas = container.querySelector('.pixel-card-canvas');
+    const createdCanvas = !canvas;
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.className = 'pixel-card-canvas';
+      canvas.setAttribute('aria-hidden', 'true');
+      container.prepend(canvas);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      if (createdCanvas) canvas.remove();
+      return null;
+    }
+
+    const reduce = prefersReducedMotion();
+    const preset = PC_VARIANTS[options.variant] || PC_VARIANTS.default;
+    const darkList = pcToList(options.colors);
+    const lightList = pcToList(options.lightColors);
+    const darkGlow = options.glowColor;
+    const lightGlow = options.lightGlowColor;
+    const darkOpacity = options.opacity ?? 1;
+    const lightOpacity = options.lightOpacity ?? darkOpacity;
+    const focusOff = options.noFocus ?? preset.noFocus;
+    const radius = Math.max(0, Number(options.radius ?? 24));
+
+    const settings = {
+      colors: darkList.length ? darkList : preset.colors.dark,
+      gap: Math.max(2, Number(options.gap ?? preset.gap) || preset.gap),
+      speed: clamp(Number(options.speed ?? preset.speed) || 0, 0, 100),
+      pixelSize: Math.max(0.5, Number(options.pixelSize ?? 2)),
+      shape: PC_SHAPES[options.shape] ?? 0,
+      origin: options.origin === 'pointer' ? 'pointer' : 'center',
+      revealDuration: Math.max(50, Number(options.revealDuration ?? 600)),
+      spotlight: clamp(Number(options.spotlight ?? 0.5), 0, 1),
+      glow: clamp(Number(options.glow ?? 0.5), 0, 1),
+      glowColor: pcToRgb(darkGlow || preset.glow.dark),
+      opacity: clamp(Number(darkOpacity), 0, 1),
+      fade: clamp(Number(options.fade ?? 0), 0, 1),
+      trigger: PC_TRIGGERS.includes(options.trigger) ? options.trigger : 'hover',
+      clickPulse: options.clickPulse !== false,
+      intro: options.intro !== false,
+      introDelay: Math.max(0, Number(options.introDelay ?? 0)),
+    };
+
+    container.classList.add('pixel-card');
+    container.style.setProperty('--pixel-card-radius', `${radius}px`);
+    if (options.width !== undefined) {
+      container.style.setProperty(
+        '--pixel-card-width',
+        typeof options.width === 'number' ? `${options.width}px` : options.width
+      );
+    }
+    if (options.height !== undefined) {
+      container.style.setProperty(
+        '--pixel-card-height',
+        typeof options.height === 'number' ? `${options.height}px` : options.height
+      );
+    }
+    const addedTabIndex = !focusOff && !container.hasAttribute('tabindex');
+    if (addedTabIndex) container.setAttribute('tabindex', '0');
+
+    const state = {
+      alive: true,
+      raf: 0,
+      last: 0,
+      time: 0,
+      visible: true,
+      width: 0,
+      height: 0,
+      ratio: 1,
+      key: '',
+      count: 0,
+      x: new Float32Array(0),
+      y: new Float32Array(0),
+      tint: new Uint8Array(0),
+      size: new Float32Array(0),
+      phase: new Float32Array(0),
+      rate: new Float32Array(0),
+      jitter: new Float32Array(0),
+      presence: new Float32Array(0),
+      delay: new Float32Array(0),
+      mask: new Float32Array(0),
+      maskKey: '',
+      mode: settings.trigger,
+      active: false,
+      changedAt: 0,
+      originX: 0,
+      originY: 0,
+      maxDistance: 1,
+      pointerX: 0,
+      pointerY: 0,
+      spotX: 0,
+      spotY: 0,
+      spotVX: 0,
+      spotVY: 0,
+      spotPower: 0,
+      hovering: false,
+      pulses: [],
+      dt: 1 / 60,
+      releaseAt: -1,
+      introAt: -1,
+    };
+
+    const schedule = () => {
+      const span = settings.revealDuration / 1000;
+      let far = 1;
+      for (let i = 0; i < state.count; i++) {
+        far = Math.max(far, Math.hypot(state.x[i] - state.originX, state.y[i] - state.originY));
+      }
+      state.maxDistance = far;
+      for (let i = 0; i < state.count; i++) {
+        const distance = Math.hypot(state.x[i] - state.originX, state.y[i] - state.originY) / far;
+        state.delay[i] = state.active
+          ? distance * span * 0.82 + state.jitter[i] * span * 0.18
+          : (1 - distance) * span * 0.45 + state.jitter[i] * span * 0.1;
+      }
+    };
+
+    const build = () => {
+      const rect = container.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      if (width < 2 || height < 2) return false;
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      const key = [width, height, ratio, settings.gap, settings.pixelSize, settings.colors.join(',')].join('|');
+      if (key === state.key) return true;
+      state.key = key;
+      state.width = width;
+      state.height = height;
+      state.ratio = ratio;
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+
+      const columns = Math.floor((width - 1) / settings.gap) + 1;
+      const rows = Math.floor((height - 1) / settings.gap) + 1;
+      const offsetX = (width - (columns - 1) * settings.gap) / 2;
+      const offsetY = (height - (rows - 1) * settings.gap) / 2;
+      const count = columns * rows;
+      const previous = state.presence;
+      state.count = count;
+      state.x = new Float32Array(count);
+      state.y = new Float32Array(count);
+      state.tint = new Uint8Array(count);
+      state.size = new Float32Array(count);
+      state.phase = new Float32Array(count);
+      state.rate = new Float32Array(count);
+      state.jitter = new Float32Array(count);
+      state.presence = new Float32Array(count);
+      state.delay = new Float32Array(count);
+      let i = 0;
+      for (let column = 0; column < columns; column++) {
+        for (let row = 0; row < rows; row++) {
+          state.x[i] = offsetX + column * settings.gap;
+          state.y[i] = offsetY + row * settings.gap;
+          state.tint[i] = Math.floor(Math.random() * settings.colors.length);
+          state.size[i] = settings.pixelSize * (0.25 + Math.random() * 0.75);
+          state.phase[i] = Math.random() * Math.PI * 2;
+          state.rate[i] = 0.55 + Math.random() * 0.9;
+          state.jitter[i] = Math.random();
+          if (previous.length) state.presence[i] = previous[Math.min(i, previous.length - 1)];
+          i++;
+        }
+      }
+      state.maxDistance = Math.hypot(width, height);
+      if (!state.hovering) {
+        state.pointerX = width / 2;
+        state.pointerY = height / 2;
+        if (state.spotPower < 0.01) {
+          state.spotX = state.pointerX;
+          state.spotY = state.pointerY;
+        }
+        state.originX = width / 2;
+        state.originY = height / 2;
+      }
+      schedule();
+      return true;
+    };
+
+    const wake = () => {
+      if (!state.raf && state.alive && state.visible) state.raf = requestAnimationFrame(frame);
+    };
+
+    const setActiveState = (value, px, py) => {
+      if (state.active === value) return;
+      state.active = value;
+      state.changedAt = state.time;
+      if (value) {
+        const usePointer = settings.origin === 'pointer' && px !== undefined && py !== undefined;
+        state.originX = usePointer ? px : state.width / 2;
+        state.originY = usePointer ? py : state.height / 2;
+      }
+      schedule();
+      if (value) container.setAttribute('data-active', '');
+      else container.removeAttribute('data-active');
+      wake();
+    };
+
+    const applyThemePalette = (isLight) => {
+      const tone = isLight ? 'light' : 'dark';
+      container.setAttribute('data-theme', tone);
+      const customPalette = isLight ? (lightList.length ? lightList : darkList) : darkList;
+      settings.colors = customPalette.length ? customPalette : preset.colors[tone];
+      const glowHex = isLight ? (lightGlow || darkGlow) : darkGlow;
+      settings.glowColor = pcToRgb(glowHex || preset.glow[tone]);
+      settings.opacity = clamp(Number(isLight ? lightOpacity : darkOpacity), 0, 1);
+      state.key = '';
+      state.maskKey = '';
+    };
+
+    const draw = () => {
+      const { width, height, ratio } = state;
+      if (width < 2 || height < 2) return 0;
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const maskKey = `${state.count}|${width}|${height}|${settings.fade}`;
+      if (state.maskKey !== maskKey) {
+        state.maskKey = maskKey;
+        state.mask = new Float32Array(state.count);
+        const near = Math.min(width, height) * 0.05;
+        const far = Math.min(width, height) * 0.42;
+        for (let i = 0; i < state.count; i++) {
+          const edge = Math.min(state.x[i], width - state.x[i], state.y[i], height - state.y[i]);
+          const t = clamp((edge - near) / (far - near), 0, 1);
+          state.mask[i] = 1 - settings.fade * t * t * t * (t * (t * 6 - 15) + 10);
+        }
+      }
+
+      let presenceSum = 0;
+      const elapsed = state.time - state.changedAt;
+      const appearStep = state.dt / PC_APPEAR;
+      const exitStep = state.dt / PC_EXIT;
+      for (let i = 0; i < state.count; i++) {
+        const current = state.presence[i];
+        const ready = elapsed >= state.delay[i] || reduce;
+        const target = state.active ? (ready ? 1 : 0) : ready ? 0 : current;
+        if (reduce) state.presence[i] = target;
+        else if (target > current) state.presence[i] = Math.min(1, current + appearStep);
+        else if (target < current) state.presence[i] = Math.max(0, current - exitStep);
+        presenceSum += state.presence[i];
+      }
+      const presenceAvg = state.count ? presenceSum / state.count : 0;
+
+      if (settings.glow > 0 && presenceAvg > 0.001) {
+        const [r, g, b] = settings.glowColor;
+        const cx = state.spotPower > 0.01 ? state.spotX : state.originX;
+        const cy = state.spotPower > 0.01 ? state.spotY : state.originY;
+        const reach = Math.max(width, height) * 0.85;
+        const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, reach);
+        const strength = settings.glow * settings.opacity * 0.32 * Math.min(1, presenceAvg * 1.4);
+        gradient.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${strength})`);
+        gradient.addColorStop(0.45, `rgba(${r}, ${g}, ${b}, ${strength * 0.35})`);
+        gradient.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      const spotRadius = Math.min(width, height) * 0.38 + 30;
+      const spotStrength = settings.spotlight * state.spotPower;
+      const pulses = state.pulses;
+      const twinkle = reduce ? 0 : pcSmoothstep(0, 100, settings.speed) > 0 ? 1 : 0;
+      const frequency = (settings.speed / 35) * 1.35;
+
+      for (let color = 0; color < settings.colors.length; color++) {
+        ctx.fillStyle = settings.colors[color];
+        for (let i = 0; i < state.count; i++) {
+          if (state.tint[i] !== color) continue;
+          const presence = state.presence[i];
+          if (presence <= 0.002) continue;
+          const x = state.x[i];
+          const y = state.y[i];
+          let size = state.size[i];
+          let alpha = 0.5 + presence * 0.38;
+          if (twinkle) {
+            const wave = Math.sin(state.phase[i] + state.time * frequency * state.rate[i]);
+            size *= 0.62 + 0.38 * wave;
+            alpha += 0.12 * wave + (state.jitter[i] > 0.92 ? 0.35 * Math.max(0, wave) : 0);
+          }
+          size *= pcEaseOutBack(presence);
+          const flash = presence < 1 && state.active ? Math.sin(presence * Math.PI) : 0;
+          size *= 1 + flash * 0.9;
+          alpha += flash * 0.6;
+          if (spotStrength > 0.001) {
+            const near = pcSmoothstep(spotRadius, 0, Math.hypot(x - state.spotX, y - state.spotY));
+            size *= 1 + spotStrength * near * near * 2.4;
+            alpha += spotStrength * near * 0.45;
+          }
+          alpha = Math.min(1, alpha) * state.mask[i] * settings.opacity;
+          if (alpha <= 0.004) continue;
+          for (let p = 0; p < pulses.length; p++) {
+            const pulse = pulses[p];
+            const band = (Math.hypot(x - pulse.x, y - pulse.y) - pulse.radius) / 26;
+            const wave = Math.exp(-band * band) * pulse.power;
+            size *= 1 + wave * 1.4;
+            alpha = Math.min(1, alpha + wave * 0.5);
+          }
+          if (size <= 0.05) continue;
+          ctx.globalAlpha = alpha;
+          if (settings.shape === 1) {
+            ctx.beginPath();
+            ctx.arc(x, y, size * 0.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (settings.shape === 2) {
+            const half = size * 0.62;
+            ctx.beginPath();
+            ctx.moveTo(x, y - half);
+            ctx.lineTo(x + half, y);
+            ctx.lineTo(x, y + half);
+            ctx.lineTo(x - half, y);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            ctx.fillRect(x - size * 0.5, y - size * 0.5, size, size);
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+      return presenceSum;
+    };
+
+    function frame(now) {
+      state.raf = 0;
+      if (!state.alive) return;
+      const dt = state.last ? Math.min(0.05, (now - state.last) / 1000) : 1 / 60;
+      state.last = now;
+      state.dt = dt;
+      state.time += dt;
+      if (!build()) {
+        state.last = 0;
+        return;
+      }
+
+      if (state.introAt >= 0 && state.time >= state.introAt) {
+        state.introAt = -1;
+        if (!state.active) {
+          setActiveState(true);
+          if (state.mode !== 'always') state.releaseAt = state.time + settings.revealDuration / 1000 + 0.7;
+        }
+      }
+
+      if (state.releaseAt >= 0 && state.time >= state.releaseAt && !state.hovering && state.mode !== 'always') {
+        state.releaseAt = -1;
+        setActiveState(false);
+      }
+
+      const want = state.hovering && !reduce ? 1 : 0;
+      state.spotPower += (want - state.spotPower) * (1 - Math.exp(-(want ? 6 : 3) * dt));
+      const stiffness = 120;
+      const damping = 2 * Math.sqrt(stiffness) * 0.9;
+      state.spotVX += (stiffness * (state.pointerX - state.spotX) - damping * state.spotVX) * dt;
+      state.spotVY += (stiffness * (state.pointerY - state.spotY) - damping * state.spotVY) * dt;
+      state.spotX += state.spotVX * dt;
+      state.spotY += state.spotVY * dt;
+
+      const pulseSpeed = state.maxDistance / Math.max(0.35, (settings.revealDuration / 1000) * 0.9);
+      state.pulses = state.pulses.filter((pulse) => {
+        pulse.radius += pulseSpeed * dt;
+        pulse.power = Math.max(0, 1 - pulse.radius / (state.maxDistance + 40));
+        return pulse.power > 0;
+      });
+
+      const presence = draw();
+      const settling =
+        state.active ||
+        state.introAt >= 0 ||
+        presence > 0 ||
+        state.pulses.length > 0 ||
+        state.spotPower > 0.002 ||
+        Math.abs(state.spotVX) + Math.abs(state.spotVY) > 0.5;
+      if (settling && state.visible) state.raf = requestAnimationFrame(frame);
+      else state.last = 0;
+    }
+
+    let introStarted = false;
+    const maybeStartIntro = () => {
+      if (introStarted || !state.visible || state.width < 2 || state.height < 2) return;
+      if (settings.trigger === 'always' || (settings.intro && !reduce)) {
+        introStarted = true;
+        state.introAt = state.time + settings.introDelay / 1000;
+        wake();
+      }
+    };
+
+    const local = (event) => {
+      const rect = container.getBoundingClientRect();
+      return [event.clientX - rect.left, event.clientY - rect.top];
+    };
+
+    const onEnter = (event) => {
+      const [px, py] = local(event);
+      state.hovering = event.pointerType !== 'touch';
+      state.pointerX = px;
+      state.pointerY = py;
+      if (state.spotPower < 0.01) {
+        state.spotX = px;
+        state.spotY = py;
+        state.spotVX = 0;
+        state.spotVY = 0;
+      }
+      if (state.mode === 'hover') {
+        state.releaseAt = -1;
+        state.introAt = -1;
+        setActiveState(true, px, py);
+      }
+      wake();
+    };
+
+    const onMove = (event) => {
+      const [px, py] = local(event);
+      state.pointerX = px;
+      state.pointerY = py;
+      wake();
+    };
+
+    const onLeave = (event) => {
+      state.hovering = false;
+      if (state.mode === 'hover') {
+        if (event.pointerType === 'touch') state.releaseAt = state.time + 1.2;
+        else setActiveState(false);
+      }
+      wake();
+    };
+
+    const onDown = (event) => {
+      const [px, py] = local(event);
+      if (state.mode === 'click') {
+        state.introAt = -1;
+        state.releaseAt = -1;
+        setActiveState(!state.active, px, py);
+      } else if (!state.active) {
+        setActiveState(true, px, py);
+      }
+      if (settings.clickPulse && !reduce && state.active) {
+        state.pulses.push({ x: px, y: py, radius: 0, power: 1 });
+      }
+      wake();
+    };
+
+    const onOutside = (event) => {
+      if (state.mode === 'click' && state.active && !container.contains(event.target)) setActiveState(false);
+    };
+
+    const onKey = (event) => {
+      if (state.mode !== 'click' || event.target !== container) return;
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      setActiveState(!state.active);
+    };
+
+    const onFocus = (event) => {
+      if (event.currentTarget.contains(event.relatedTarget)) return;
+      if (state.mode === 'hover') setActiveState(true);
+    };
+
+    const onBlur = (event) => {
+      if (event.currentTarget.contains(event.relatedTarget)) return;
+      if (state.mode === 'hover' && !state.hovering) setActiveState(false);
+    };
+
+    container.addEventListener('pointerenter', onEnter);
+    container.addEventListener('pointermove', onMove);
+    container.addEventListener('pointerleave', onLeave);
+    container.addEventListener('pointerdown', onDown);
+    container.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onOutside);
+    if (!focusOff) {
+      container.addEventListener('focus', onFocus);
+      container.addEventListener('blur', onBlur);
+    }
+
+    const resizeObserver = window.ResizeObserver
+      ? new ResizeObserver(() => {
+          if (build()) {
+            maybeStartIntro();
+            wake();
+          }
+        })
+      : null;
+    resizeObserver?.observe(container);
+
+    const visibility = new IntersectionObserver((entries) => {
+      state.visible = entries.some((entry) => entry.isIntersecting);
+      if (state.visible) {
+        build();
+        maybeStartIntro();
+        wake();
+      }
+    });
+    visibility.observe(container);
+
+    applyThemePalette(getTheme() === 'light');
+    if (build()) maybeStartIntro();
+
+    const handle = {
+      el: container,
+      refreshTheme(isLight) {
+        applyThemePalette(Boolean(isLight));
+        build();
+        wake();
+      },
+      destroy() {
+        state.alive = false;
+        cancelAnimationFrame(state.raf);
+        state.raf = 0;
+        resizeObserver?.disconnect();
+        visibility.disconnect();
+        container.removeEventListener('pointerenter', onEnter);
+        container.removeEventListener('pointermove', onMove);
+        container.removeEventListener('pointerleave', onLeave);
+        container.removeEventListener('pointerdown', onDown);
+        container.removeEventListener('keydown', onKey);
+        document.removeEventListener('pointerdown', onOutside);
+        if (!focusOff) {
+          container.removeEventListener('focus', onFocus);
+          container.removeEventListener('blur', onBlur);
+        }
+        container.removeAttribute('data-active');
+        if (addedTabIndex) container.removeAttribute('tabindex');
+        if (createdCanvas) canvas.remove();
+        delete container._rbPixelCard;
+        pixelHandles.delete(handle);
+      },
+    };
+    container._rbPixelCard = handle;
+    pixelHandles.add(handle);
+    return handle;
+  }
+
+  function unmountPixelCards(root = document) {
+    if (!root) return;
+    if (root._rbPixelCard) root._rbPixelCard.destroy();
+    if (root.querySelectorAll) {
+      root.querySelectorAll('[data-pixel-card="1"]').forEach((node) => {
+        node._rbPixelCard?.destroy();
+      });
+    }
+  }
+
+  function mountPixelCards(root = document) {
+    for (const h of [...pixelHandles]) {
+      if (!h.el?.isConnected) h.destroy();
+    }
+    if (!root) return [];
+
+    const numAttr = (node, attr, fallback) => {
+      const raw = node.getAttribute(attr);
+      if (raw === null || raw === '') return fallback;
+      const val = Number(raw);
+      return Number.isFinite(val) ? val : fallback;
+    };
+
+    const targets = [];
+    if (root.matches?.('[data-pixel-card="1"]')) targets.push(root);
+    if (root.querySelectorAll) {
+      root.querySelectorAll('[data-pixel-card="1"]').forEach((node) => targets.push(node));
+    }
+
+    const res = [];
+    for (const node of targets) {
+      const h = mountPixelCard(node, {
+        variant: node.getAttribute('data-pc-variant') || 'default',
+        colors: node.getAttribute('data-pc-colors') || undefined,
+        lightColors: node.getAttribute('data-pc-light-colors') || undefined,
+        glowColor: node.getAttribute('data-pc-glow-color') || undefined,
+        lightGlowColor: node.getAttribute('data-pc-light-glow-color') || undefined,
+        shape: node.getAttribute('data-pc-shape') || 'square',
+        origin: node.getAttribute('data-pc-origin') || 'center',
+        gap: numAttr(node, 'data-pc-gap', undefined),
+        pixelSize: numAttr(node, 'data-pc-pixel-size', 2),
+        speed: numAttr(node, 'data-pc-speed', undefined),
+        revealDuration: numAttr(node, 'data-pc-reveal', 600),
+        spotlight: numAttr(node, 'data-pc-spotlight', 0.5),
+        glow: numAttr(node, 'data-pc-glow', 0.5),
+        opacity: numAttr(node, 'data-pc-opacity', 1),
+        lightOpacity: numAttr(node, 'data-pc-light-opacity', undefined),
+        fade: numAttr(node, 'data-pc-fade', 0),
+        trigger: node.getAttribute('data-pc-trigger') || 'hover',
+        radius: numAttr(node, 'data-pc-radius', 12),
+        introDelay: numAttr(node, 'data-pc-intro-delay', 0),
+        clickPulse: node.getAttribute('data-pc-click-pulse') !== 'false',
+        intro: node.getAttribute('data-pc-intro') !== 'false',
+        noFocus: node.getAttribute('data-pc-no-focus') === 'true',
+      });
+      if (h) res.push(h);
+    }
+    return res;
+  }
+
+  // ===========================================================================
   // Auto-mount & Theme Observer
   // ===========================================================================
 
@@ -2612,6 +4175,20 @@ void main() {
     const isLight = getTheme() === 'light';
     for (const h of mounted) {
       h?.refreshTheme?.(isLight);
+    }
+    for (const h of [...glassHandles]) {
+      if (!h.el?.isConnected) {
+        h.destroy();
+      } else {
+        h.refreshTheme(isLight);
+      }
+    }
+    for (const h of [...pixelHandles]) {
+      if (!h.el?.isConnected) {
+        h.destroy();
+      } else {
+        h.refreshTheme(isLight);
+      }
     }
   }
 
@@ -2718,6 +4295,37 @@ void main() {
       if (h) mounted.push(h);
     }
 
+    const rcNumAttr = (node, attr, fallback) => {
+      const raw = node.getAttribute(attr);
+      if (raw === null || raw === '') return fallback;
+      const val = Number(raw);
+      return Number.isFinite(val) ? val : fallback;
+    };
+
+    document.querySelectorAll('[data-reflective-card="1"]').forEach((card) => {
+      const h = mountReflectiveCard(card, {
+        tint: card.getAttribute('data-rc-tint') || '#7c3aed',
+        lightTint: card.getAttribute('data-rc-light-tint') || '#e4dcff',
+        metalness: rcNumAttr(card, 'data-rc-metalness', 0.8),
+        roughness: rcNumAttr(card, 'data-rc-roughness', 0.3),
+        blurStrength: rcNumAttr(card, 'data-rc-blur', 6),
+        grayscale: rcNumAttr(card, 'data-rc-grayscale', 1),
+        warp: rcNumAttr(card, 'data-rc-warp', 0.6),
+        warpScale: rcNumAttr(card, 'data-rc-warp-scale', 1),
+        shine: rcNumAttr(card, 'data-rc-shine', 1),
+        bevel: rcNumAttr(card, 'data-rc-bevel', 2.5),
+        glare: rcNumAttr(card, 'data-rc-glare', 0.5),
+        radius: rcNumAttr(card, 'data-rc-radius', 16),
+        tiltStrength: rcNumAttr(card, 'data-rc-tilt', 6),
+        enableTilt: card.getAttribute('data-rc-enable-tilt') !== 'false',
+        intro: card.getAttribute('data-rc-intro') !== 'false',
+      });
+      if (h) mounted.push(h);
+    });
+
+    mountGlassSurfaces(document);
+    mountPixelCards(document);
+
     document.querySelectorAll('[data-specular="1"]').forEach((btn) => {
       const h = mountSpecularButton(btn, {
         radius: 13,
@@ -2739,6 +4347,13 @@ void main() {
     mountGlowCursor,
     mountGradientASCII,
     mountDepthText,
+    mountReflectiveCard,
+    mountGlassSurface,
+    mountGlassSurfaces,
+    unmountGlassSurfaces,
+    mountPixelCard,
+    mountPixelCards,
+    unmountPixelCards,
     refreshTheme,
   };
 

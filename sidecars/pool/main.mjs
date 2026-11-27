@@ -39,9 +39,16 @@ import {
 import { accountHealth, recordAvailability, availabilityFor } from './lib/health.mjs';
 import {
   startRelay, relayStatus, relaySetActive, relayBindConversation, relayUnbanAccounts,
+  relayResetTokenUsage,
   connectRemoteRelay, remoteSetActive, remoteSyncPool, remoteBindConversation,
+  remoteResetTokenUsage,
   RELAY_BUILD_ID,
 } from './relay.mjs';
+import {
+  loadTokenUsage, saveTokenUsage, resetTokenUsage, publicAccountTokenUsage,
+  publicAccountTokenUsageByRange, summarizePoolTokenUsage, summarizePoolTokenUsageByRange,
+  normalizeTokenRange, tokenUsageFileFor,
+} from './lib/token-usage.mjs';
 import { listTrajectories } from './lib/session.mjs';
 import { parseProxyText, fetchSubscription } from './lib/proxy-parser.mjs';
 import {
@@ -54,7 +61,9 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = join(__dirname, 'ui');
+const UI_FONTS_DIR = join(UI_DIR, 'fonts');
 const uiAssetCache = new Map(); // filename -> { mtimeMs, text }
+const fontAssetCache = new Map(); // filename -> { mtimeMs, buf }
 
 function readUiAsset(filename) {
   const p = join(UI_DIR, filename);
@@ -64,6 +73,16 @@ function readUiAsset(filename) {
   const text = readFileSync(p, 'utf8');
   uiAssetCache.set(filename, { mtimeMs, text });
   return text;
+}
+
+function readFontAsset(filename) {
+  const p = join(UI_FONTS_DIR, filename);
+  const mtimeMs = statSync(p).mtimeMs;
+  const cached = fontAssetCache.get(filename);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.buf;
+  const buf = readFileSync(p);
+  fontAssetCache.set(filename, { mtimeMs, buf });
+  return buf;
 }
 
 // ------------------------------------------------------------------ logging
@@ -141,11 +160,27 @@ const state = {
   relayHealthCache: { data: null, at: 0 },
   proxyStore: null,
   proxyCoreCache: { data: null, at: 0 },
+  tokenUsage: null,
+  tokenUsageMtime: 0,
   startedAt: new Date().toISOString(),
   relay: null,
   sidecarPort: null,
   pendingManualRefresh: null,
 };
+
+function reloadTokenUsageIfChanged({ bump = false } = {}) {
+  const prevLoaded = Boolean(state.tokenUsage);
+  const file = tokenUsageFileFor(DATA_DIR);
+  const st = statSync(file, { throwIfNoEntry: false });
+  const m = st ? st.mtimeMs : 0;
+  if (!state.tokenUsage || m !== state.tokenUsageMtime) {
+    state.tokenUsageMtime = m;
+    state.tokenUsage = loadTokenUsage(DATA_DIR);
+    if (bump && prevLoaded) bumpRev();
+    return true;
+  }
+  return false;
+}
 
 function detectEnv() {
   return {
@@ -547,16 +582,20 @@ export async function buildStatePayload({ slim = false } = {}) {
 
   if (!state.proxyStore) state.proxyStore = loadProxyStore();
   const proxyRuntime = readProxyRuntime();
+  reloadTokenUsageIfChanged();
 
+  const nowMs = Date.now();
+  const activeRange = normalizeTokenRange(state.pool.settings?.tokenRange);
   const thresholdPct = state.pool.settings.thresholdPct ?? 8;
   const lowPct = state.pool.settings.lowPct ?? 25;
   const relayMeta = buildRelayStatus();
   const appProxy = buildAppProxyPayload(relaySnap || relayMeta);
+  const tokenUsageByRange = summarizePoolTokenUsageByRange(state.tokenUsage, { nowMs });
 
   return {
     ok: true,
     rev: state.rev,
-    now: new Date().toISOString(),
+    now: new Date(nowMs).toISOString(),
     env: detectEnv(),
     active,
     live,
@@ -574,6 +613,8 @@ export async function buildStatePayload({ slim = false } = {}) {
     appProxyId: state.proxyStore.appProxyId ?? null,
     appProxy,
     proxyCore,
+    tokenUsage: tokenUsageByRange[activeRange],
+    tokenUsageByRange,
     accounts: state.pool.accounts.map((a) => {
       const pub = publicAccount(a, state.pool.activeId);
       const trend = accountTrend(a.id, state.history, thresholdPct);
@@ -583,6 +624,9 @@ export async function buildStatePayload({ slim = false } = {}) {
       pub.health = accountHealth(a, { lowPct });
       pub.availability = availabilityFor(state.history, a.id);
       pub.modelLimit = describeModelLimit(a);
+      const tokByRange = publicAccountTokenUsageByRange(state.tokenUsage, a.id, { nowMs });
+      pub.tokenUsage = tokByRange[activeRange];
+      pub.tokenUsageByRange = tokByRange;
       const pref = getAccountProxySetting(state.proxyStore, a.id);
       const eff = resolveEffectiveProxyNode(state.proxyStore, a.id);
       pub.proxyMode = pref.mode;
@@ -786,8 +830,22 @@ app.page('/style.css', () => {
   return new Response(readUiAsset('style.css'), { contentType: 'text/css; charset=utf-8' });
 });
 
+try {
+  if (existsSync(UI_FONTS_DIR)) {
+    for (const fontFile of readdirSync(UI_FONTS_DIR).filter((x) => x.endsWith('.woff2'))) {
+      app.page(`/fonts/${fontFile}`, () => new Response(readFontAsset(fontFile), {
+        contentType: 'font/woff2',
+        headers: { 'Cache-Control': 'public, max-age=31536000, immutable' },
+      }));
+    }
+  }
+} catch (e) {
+  log(`font routes init skipped: ${e?.message || e}`);
+}
+
 /** Snapshot for the panel. Supports ?slim=1&sinceRev=<rev> for fast no-op poll ticks. */
 app.api('/api/state', async (body = {}) => {
+  reloadTokenUsageIfChanged({ bump: true });
   const slim = body.slim === '1' || body.slim === true || body.slim === 'true';
   const sinceRev = body.sinceRev !== undefined && body.sinceRev !== '' ? Number(body.sinceRev) : null;
   if (slim && sinceRev !== null && sinceRev === state.rev && !state.pollProgress.running) {
@@ -1205,6 +1263,9 @@ app.api('/api/settings', async (body = {}) => {
   if (body.multiConversationMode === 'isolate' || body.multiConversationMode === 'shared') {
     s.multiConversationMode = body.multiConversationMode;
   }
+  if (['5h', '7d', '30d', 'all'].includes(body.tokenRange)) {
+    s.tokenRange = body.tokenRange;
+  }
   bumpRev();
   savePool(state.pool);
   relaySyncIfRemote().catch(() => {});
@@ -1214,6 +1275,7 @@ app.api('/api/settings', async (body = {}) => {
     thresholdPct: s.thresholdPct,
     pollSec: s.pollSec,
     multiConversationMode: s.multiConversationMode,
+    tokenRange: s.tokenRange,
   });
   return { ok: true, settings: s, state: await buildStatePayload({ slim: true }) };
 });
@@ -1355,8 +1417,42 @@ app.api('/api/account', async (body = {}) => {
   return { ok: true, state: await buildStatePayload({ slim: true }) };
 });
 
+app.api('/api/token-usage/reset', async (body = {}) => {
+  const rawId = body.id ? String(body.id).trim() : null;
+  let acct = null;
+  let accountId = null;
+  if (rawId) {
+    const key = rawId.toLowerCase();
+    acct = state.pool.accounts.find((a) => a.id.toLowerCase() === key || a.email.toLowerCase() === key);
+    if (!acct) return { ok: false, error: 'account not found' };
+    accountId = acct.id;
+  }
+
+  let resetViaRelay = false;
+  if (state.relay?.remote && state.relay?.url) {
+    const rr = await remoteResetTokenUsage(state.relay.url, accountId);
+    resetViaRelay = Boolean(rr?.ok);
+  } else if (relayStatus().listening) {
+    const rr = relayResetTokenUsage(accountId);
+    resetViaRelay = Boolean(rr?.ok);
+  }
+
+  if (!resetViaRelay) {
+    reloadTokenUsageIfChanged();
+    resetTokenUsage(state.tokenUsage, { accountId });
+    saveTokenUsage(state.tokenUsage, DATA_DIR);
+  }
+
+  state.tokenUsageMtime = -1;
+  reloadTokenUsageIfChanged();
+  bumpRev();
+  pushEvent('token-usage-reset', { target: acct ? acct.email : 'all' });
+  return { ok: true, state: await buildStatePayload({ slim: true }) };
+});
+
 app.api('/api/export', async () => {
-  return buildSanitizedExport(state.pool, state.proxyStore);
+  reloadTokenUsageIfChanged();
+  return buildSanitizedExport(state.pool, state.proxyStore, state.tokenUsage);
 }, 'GET');
 
 app.api('/api/diagnostics', async () => {
@@ -1369,6 +1465,7 @@ app.api('/api/diagnostics', async () => {
     remoteHealth = await connectRemoteRelay(state.relay.url);
   }
   if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadTokenUsageIfChanged();
   const proxyCore = await getCachedProxyCoreStatus({ force: true });
   const gNode = state.proxyStore.globalProxyId
     ? state.proxyStore.proxies.find((p) => p.id === state.proxyStore.globalProxyId)
@@ -1388,6 +1485,8 @@ app.api('/api/diagnostics', async () => {
     relay: relayMeta,
     relayHealth: remoteHealth || relayStatus(),
     appProxy,
+    tokenUsage: summarizePoolTokenUsage(state.tokenUsage, { range: 'all' }),
+    tokenUsageByRange: summarizePoolTokenUsageByRange(state.tokenUsage),
     proxy: {
       core: proxyCore,
       nodeCount: state.proxyStore.proxies.length,
@@ -2081,6 +2180,7 @@ async function boot() {
   state.pool = loadPool();
   state.history = loadHistory();
   state.proxyStore = loadProxyStore();
+  reloadTokenUsageIfChanged();
   pruneProxyStore(state.proxyStore, state.pool.accounts.map((a) => a.id));
   log(`loaded pool: ${state.pool.accounts.length} accounts, activeId=${state.pool.activeId}, proxies=${state.proxyStore.proxies.length}`);
 

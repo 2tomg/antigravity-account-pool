@@ -80,6 +80,16 @@ const dom = {
   proxyNodeList: el('proxy-node-list'),
   filterBar: el('filter-bar'),
   filterIndicator: el('filter-indicator'),
+  tokenRangeBar: el('token-range-bar'),
+  tokenRangeToggle: el('token-range-toggle'),
+  tokenRangeExpandHint: el('token-range-expand-hint'),
+  tokenRangeTotal: el('token-range-total'),
+  tokenRangeMeta: el('token-range-meta'),
+  tokenRangeSub: el('token-range-sub'),
+  tokenRangeDetailWrap: el('token-range-detail-wrap'),
+  tokenRangeDetailTitle: el('token-range-detail-title'),
+  tokenRangeReset: el('token-range-reset'),
+  tokenRangeModels: el('token-range-models'),
   sortBtn: el('sort-btn'),
   sortLabel: el('sort-label'),
   searchWrap: el('search-wrap'),
@@ -104,6 +114,7 @@ const dom = {
   diagOverlay: el('diag-overlay'),
   diagClose: el('diag-close'),
   diagBody: el('diag-body'),
+  diagResetTokens: el('diag-reset-tokens'),
   diagExport: el('diag-export'),
   toast: el('toast'),
   toastText: el('toast-text'),
@@ -119,9 +130,35 @@ let reqGen = 0;
 
 // UI view state
 let activeFilter = 'all'; // all | ready | pro | issue
+const TOKEN_RANGE_LABELS = {
+  '5h': '5h',
+  '7d': '一周',
+  '30d': '一月',
+  all: '永久',
+};
+let activeTokenRange = 'all';
+let userPickedTokenRange = false;
+let tokenCardExpanded = false;
+try {
+  const savedRange = localStorage.getItem('ag_pool_token_range');
+  if (savedRange && savedRange in TOKEN_RANGE_LABELS) {
+    activeTokenRange = savedRange;
+    userPickedTokenRange = true;
+  }
+} catch { /* ignore */ }
+
+function getPoolTokenUsage(state, range = activeTokenRange) {
+  return state?.tokenUsageByRange?.[range] || state?.tokenUsage || null;
+}
+
+function getAccountTokenUsage(a, range = activeTokenRange) {
+  return a?.tokenUsageByRange?.[range] || a?.tokenUsage || { totalTokens: 0, requests: 0, models: [] };
+}
+
 const SORT_MODES = [
   { id: 'default', label: '默认' },
   { id: 'headroom', label: '额度' },
+  { id: 'tokens', label: 'Token' },
   { id: 'recent', label: '最近' },
 ];
 let sortIdx = 0;
@@ -425,6 +462,89 @@ function fmtMinutes(m) {
   return r ? `${h} 小时 ${r} 分` : `${h} 小时`;
 }
 
+function fmtTokens(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0';
+  if (v < 1000) return String(Math.round(v));
+  if (v < 1e6) return `${(v / 1000).toFixed(v >= 100000 ? 0 : 1).replace(/\.0$/, '')}K`;
+  if (v < 1e9) return `${(v / 1e6).toFixed(v >= 1e8 ? 1 : 2).replace(/\.?0+$/, '')}M`;
+  return `${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B`;
+}
+
+function fmtTokensExact(n) {
+  const v = Number(n || 0);
+  return Number.isFinite(v) ? Math.max(0, Math.round(v)).toLocaleString('en-US') : '0';
+}
+
+function tokenBreakdownTitle(u) {
+  if (!u || !u.totalTokens) return '暂无 Token 记录';
+  const parts = [
+    `总计 ${fmtTokensExact(u.totalTokens)}`,
+    `输入 ${fmtTokensExact(u.inputTokens)}`,
+    `输出 ${fmtTokensExact(u.outputTokens)}`,
+  ];
+  if (u.thoughtTokens) parts.push(`思考 ${fmtTokensExact(u.thoughtTokens)}`);
+  if (u.cachedTokens) parts.push(`缓存 ${fmtTokensExact(u.cachedTokens)}`);
+  parts.push(`${u.requests || 0} 次请求`);
+  return parts.join(' · ');
+}
+
+function renderModelTokenRowsHtml(models, rangeLabel, emptyMsg) {
+  const list = Array.isArray(models) ? models : [];
+  if (!list.length) {
+    return `<div class="muted token-empty-msg">${esc(emptyMsg)}</div>`;
+  }
+  const totalPool = list.reduce((sum, m) => sum + Number(m.totalTokens || 0), 0);
+  const maxModelTokens = Math.max(1, ...list.map((m) => Number(m.totalTokens || 0)));
+  return list.map((m, idx) => {
+    const val = Number(m.totalTokens || 0);
+    const barPct = Math.max(2, Math.round((val / maxModelTokens) * 100));
+    const sharePct = totalPool > 0 ? Math.max(1, Math.round((val / totalPool) * 100)) : 0;
+    const subBits = [
+      `输入 ${fmtTokens(m.inputTokens)}`,
+      `输出 ${fmtTokens(m.outputTokens)}`,
+      m.thoughtTokens ? `思考 ${fmtTokens(m.thoughtTokens)}` : null,
+      m.cachedTokens ? `缓存 ${fmtTokens(m.cachedTokens)}` : null,
+      `${m.requests || 0} 次`,
+    ].filter(Boolean).join(' · ');
+    return `
+      <div
+        class="detail-token-row pixel-card"
+        data-pixel-card="1"
+        data-pc-colors="#e9d5ff,#a78bfa,#38bdf8,#34d399"
+        data-pc-light-colors="#7c3aed,#6366f1,#0284c7,#059669"
+        data-pc-glow-color="#a855f7"
+        data-pc-light-glow-color="#8b5cf6"
+        data-pc-shape="square"
+        data-pc-origin="center"
+        data-pc-gap="5"
+        data-pc-pixel-size="2"
+        data-pc-speed="35"
+        data-pc-reveal="520"
+        data-pc-spotlight="0.55"
+        data-pc-glow="0.5"
+        data-pc-opacity="0.42"
+        data-pc-light-opacity="0.28"
+        data-pc-fade="0.72"
+        data-pc-trigger="hover"
+        data-pc-radius="12"
+        data-pc-intro-delay="${Math.min(idx * 65, 390)}"
+        data-pc-no-focus="true"
+      >
+        <div class="detail-token-top">
+          <span class="detail-token-model" title="${esc(m.model)}">${esc(m.model)}</span>
+          <span class="detail-token-right">
+            <span class="detail-token-val" title="${esc(`${rangeLabel} · ${tokenBreakdownTitle(m)}`)}">${esc(fmtTokens(val))}</span>
+            <span class="detail-token-pct" title="占比">${sharePct}%</span>
+          </span>
+        </div>
+        <div class="detail-token-bar"><i style="width:${barPct}%"></i></div>
+        <div class="detail-token-sub" title="${esc(tokenBreakdownTitle(m))}">${esc(subBits)}</div>
+      </div>
+    `;
+  }).join('');
+}
+
 function level(pct) {
   if (pct === null || pct === undefined) return 'unknown';
   const thr = Number(lastState?.settings?.thresholdPct ?? 8);
@@ -558,10 +678,10 @@ function renderHeader(state) {
   dot.classList.toggle('warn', lv === 'warn');
   dot.classList.toggle('bad', lv === 'bad');
 
-  renderMode(relay);
+  renderMode(relay, getPoolTokenUsage(state));
 }
 
-function renderMode(relay) {
+function renderMode(relay, tokenUsage = null) {
   const badgeText = dom.modeBadge.querySelector('span');
   if (relay.active) {
     badgeText.textContent = '热切换';
@@ -584,11 +704,90 @@ function renderMode(relay) {
   }
 
   const reqs = relay.stats?.requests ?? 0;
-  if (reqs > 0) {
-    dom.relayStats.textContent = `已转发 ${reqs}`;
+  const tokTotal = tokenUsage?.totalTokens ?? 0;
+  const rangeLabel = TOKEN_RANGE_LABELS[activeTokenRange] || '永久';
+  const statBits = [];
+  if (reqs > 0) statBits.push(`已转发 ${reqs}`);
+  if (tokTotal > 0) statBits.push(`${rangeLabel} ${fmtTokens(tokTotal)} tok`);
+  if (statBits.length) {
+    dom.relayStats.textContent = statBits.join(' · ');
+    dom.relayStats.title = tokTotal > 0 ? `${rangeLabel} · ${tokenBreakdownTitle(tokenUsage)}` : '';
     dom.relayStats.classList.remove('hidden');
   } else {
+    dom.relayStats.title = '';
     dom.relayStats.classList.add('hidden');
+  }
+}
+
+function renderTokenRangeBar(state) {
+  if (!dom.tokenRangeBar) return;
+  dom.tokenRangeBar.querySelectorAll('.tr-chip[data-range]').forEach((btn) => {
+    const on = btn.dataset.range === activeTokenRange;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-selected', String(on));
+  });
+  const tu = getPoolTokenUsage(state);
+  const allTu = getPoolTokenUsage(state, 'all');
+  const total = tu?.totalTokens ?? 0;
+  const reqs = tu?.requests ?? 0;
+  const modelCnt = tu?.modelCount ?? 0;
+  const rangeLabel = TOKEN_RANGE_LABELS[activeTokenRange] || '永久';
+
+  dom.tokenRangeBar.classList.toggle('is-idle', total <= 0);
+  dom.tokenRangeBar.classList.toggle('is-expanded', tokenCardExpanded);
+  dom.tokenRangeToggle?.setAttribute('aria-expanded', String(tokenCardExpanded));
+  dom.tokenRangeDetailWrap?.classList.toggle('is-open', tokenCardExpanded);
+  if (dom.tokenRangeExpandHint) {
+    dom.tokenRangeExpandHint.textContent = tokenCardExpanded ? '收起' : '明细';
+  }
+
+  if (dom.tokenRangeTotal) {
+    dom.tokenRangeTotal.textContent = total > 0 ? `${fmtTokens(total)} tok` : '0 tok';
+    dom.tokenRangeTotal.title = total > 0
+      ? `${rangeLabel} · ${modelCnt} 个模型 · ${reqs} 次 · ${tokenBreakdownTitle(tu)}`
+      : `${rangeLabel}暂无记录`;
+  }
+  if (dom.tokenRangeMeta) {
+    dom.tokenRangeMeta.textContent = reqs > 0
+      ? `${rangeLabel} · ${reqs} 次 · ${modelCnt} 模型`
+      : `${rangeLabel} · 待记录`;
+  }
+  if (dom.tokenRangeSub) {
+    if (total > 0) {
+      const parts = [
+        `输入 ${fmtTokens(tu.inputTokens)}`,
+        `输出 ${fmtTokens(tu.outputTokens)}`,
+      ];
+      if (tu.thoughtTokens > 0) parts.push(`思考 ${fmtTokens(tu.thoughtTokens)}`);
+      if (tu.cachedTokens > 0) parts.push(`缓存 ${fmtTokens(tu.cachedTokens)}`);
+      dom.tokenRangeSub.textContent = parts.join(' · ');
+    } else {
+      dom.tokenRangeSub.textContent = `${rangeLabel}内暂无模型调用记录`;
+    }
+  }
+  if (dom.tokenRangeDetailTitle) {
+    dom.tokenRangeDetailTitle.textContent = modelCnt > 0
+      ? `各模型用量 · ${rangeLabel} (${modelCnt})`
+      : `各模型用量 · ${rangeLabel}`;
+  }
+  if (dom.tokenRangeReset) {
+    const hasLifetime = (allTu?.totalTokens || total || 0) > 0;
+    dom.tokenRangeReset.classList.toggle('hidden', !hasLifetime);
+  }
+  if (dom.tokenRangeModels) {
+    const models = Array.isArray(tu?.byModel) ? tu.byModel : [];
+    const emptyMsg = (allTu?.totalTokens || 0) > 0 && activeTokenRange !== 'all'
+      ? `当前时段（${rangeLabel}）暂无记录，永久累计 ${fmtTokens(allTu.totalTokens)} tok`
+      : '暂无模型 Token 记录（通过中继调用模型后自动统计）';
+    const nextHtml = renderModelTokenRowsHtml(models, rangeLabel, emptyMsg);
+    if (dom.tokenRangeModels._lastHtml !== nextHtml) {
+      window.ReactBits?.unmountPixelCards?.(dom.tokenRangeModels);
+      dom.tokenRangeModels.innerHTML = nextHtml;
+      dom.tokenRangeModels._lastHtml = nextHtml;
+    }
+    if (tokenCardExpanded) {
+      window.ReactBits?.mountPixelCards?.(dom.tokenRangeModels);
+    }
   }
 }
 
@@ -655,6 +854,25 @@ function renderSpark(spark, current, id) {
   </svg>`;
 }
 
+function renderModelTokenChips(a) {
+  const tu = getAccountTokenUsage(a);
+  const models = tu?.models;
+  if (!Array.isArray(models) || !models.length) return '';
+  const rangeLabel = TOKEN_RANGE_LABELS[activeTokenRange] || '永久';
+  const top = models.slice(0, 3);
+  const restCount = models.length - top.length;
+  const chips = top.map((m) => `
+    <button class="model-tok-chip" type="button" data-act="toggle-detail" data-id="${esc(a.id)}" title="${esc(`${rangeLabel} · ${m.model} · ${tokenBreakdownTitle(m)}`)}">
+      <span class="model-tok-name">${esc(m.model)}</span>
+      <span class="model-tok-num">${esc(fmtTokens(m.totalTokens))}</span>
+    </button>
+  `).join('');
+  const moreChip = restCount > 0
+    ? `<button class="model-tok-chip is-more" type="button" data-act="toggle-detail" data-id="${esc(a.id)}" title="展开查看${esc(rangeLabel)}全部 ${models.length} 个模型 Token 明细">+${restCount}</button>`
+    : '';
+  return `<div class="acct-model-tokens">${chips}${moreChip}</div>`;
+}
+
 function renderDetailsHtml(a) {
   const q = a.quota || {};
   const buckets = (q.buckets || []).map((b) => {
@@ -666,6 +884,30 @@ function renderDetailsHtml(a) {
     return `<div class="detail-bucket"><span>${esc(name)}</span><b>${fmtPct(b.pct)}</b></div>`;
   }).join('');
 
+  const rangeLabel = TOKEN_RANGE_LABELS[activeTokenRange] || '永久';
+  const tu = getAccountTokenUsage(a);
+  const allTu = getAccountTokenUsage(a, 'all');
+  const tuModels = Array.isArray(tu.models) ? tu.models : [];
+  const emptyWindowMsg = (allTu?.totalTokens || 0) > 0 && activeTokenRange !== 'all'
+    ? `当前时段（${rangeLabel}）暂无记录，永久累计 ${fmtTokens(allTu.totalTokens)} tok`
+    : '暂无模型 Token 记录（通过中继调用模型后自动统计）';
+
+  const tokenRowsHtml = `<div class="detail-token-list">${renderModelTokenRowsHtml(tuModels, rangeLabel, emptyWindowMsg)}</div>`;
+
+  const hasAnyLifetime = (allTu?.totalTokens || tu.totalTokens || 0) > 0;
+  const tokenSectionHtml = `
+    <div>
+      <div class="detail-section-head">
+        <div class="detail-section-title">模型 Token 统计 · ${esc(rangeLabel)}</div>
+        <div class="detail-section-actions">
+          ${tu.totalTokens > 0 ? `<span class="detail-section-meta" title="${esc(tokenBreakdownTitle(tu))}">共 ${esc(fmtTokens(tu.totalTokens))}</span>` : ''}
+          ${hasAnyLifetime ? `<button class="mini danger" type="button" data-act="reset-tokens" data-id="${esc(a.id)}">清零</button>` : ''}
+        </div>
+      </div>
+      ${tokenRowsHtml}
+    </div>
+  `;
+
   const cat = q.modelCatalog;
   const limitHtml = a.modelLimit
     ? `<div class="detail-limit-box">${esc(a.modelLimit.message)}</div>`
@@ -673,6 +915,7 @@ function renderDetailsHtml(a) {
 
   return `
     ${buckets ? `<div><div class="detail-section-title">全部分组额度</div><div class="detail-buckets">${buckets}</div></div>` : ''}
+    ${tokenSectionHtml}
     ${limitHtml}
     <div class="detail-note-row">
       <input class="note-input" type="text" placeholder="添加备注（如：主力号 / 试用Pro）" value="${esc(a.note || '')}" data-id="${esc(a.id)}" maxlength="40">
@@ -780,6 +1023,13 @@ function buildAccountInnerHtml(a, state) {
     return `<div class="acct-err is-network" title="${esc(tip)}">${esc(msg)}</div>`;
   })() : '';
 
+  const activeTu = getAccountTokenUsage(a);
+  const tuTotal = activeTu?.totalTokens ?? 0;
+  const tokenBadgeHtml = tuTotal > 0
+    ? `<button class="cap-badge token-badge" type="button" data-act="toggle-detail" data-id="${esc(a.id)}" title="${esc(`${TOKEN_RANGE_LABELS[activeTokenRange]} · ${tokenBreakdownTitle(activeTu)}`)}">${esc(fmtTokens(tuTotal))} tok</button>`
+    : '';
+  const modelTokensStrip = renderModelTokenChips(a);
+
   return `
     <div class="acct-top">
       <div class="acct-avatar">${av.svg}</div>
@@ -794,6 +1044,7 @@ function buildAccountInnerHtml(a, state) {
       ${renderHealth(h, a.availability)}
       ${tierBadge(a.tier)}
       ${renderCapabilityBadge(a)}
+      ${tokenBadgeHtml}
       ${proxyBadge}
       ${isActive ? '<span class="pill pill-active">当前</span>' : ''}
       ${(displayConvCount > 0 || inFlight > 0) && (isIsolate || boundExplicitCount > 0)
@@ -802,6 +1053,8 @@ function buildAccountInnerHtml(a, state) {
     </div>
 
     <div class="acct-bars">${rows || '<div class="qrow muted">尚无额度数据</div>'}</div>
+
+    ${modelTokensStrip}
 
     ${recoveryNote}
 
@@ -887,6 +1140,7 @@ function updateFilterCounts(accounts) {
     const k = elCount.dataset.count;
     if (k in counts) elCount.textContent = String(counts[k]);
   });
+  requestAnimationFrame(() => moveFilterIndicator());
 }
 
 function getVisibleAccounts(accounts) {
@@ -915,6 +1169,9 @@ function getVisibleAccounts(accounts) {
     if (pinDiff) return pinDiff;
     if (mode === 'headroom') {
       return (b.quota?.headroomPct ?? -1) - (a.quota?.headroomPct ?? -1);
+    }
+    if (mode === 'tokens') {
+      return (getAccountTokenUsage(b).totalTokens ?? 0) - (getAccountTokenUsage(a).totalTokens ?? 0);
     }
     if (mode === 'recent') {
       return String(b.lastUsedAt || '').localeCompare(String(a.lastUsedAt || ''));
@@ -967,6 +1224,7 @@ function renderAccounts(state) {
   const keepIds = new Set(visible.map((a) => a.id));
   for (const [id, node] of existingMap) {
     if (!keepIds.has(id) && !node.classList.contains('is-exiting')) {
+      window.ReactBits?.unmountPixelCards?.(node);
       node.remove();
       existingMap.delete(id);
     }
@@ -1005,8 +1263,10 @@ function renderAccounts(state) {
     if (!isEditingThisNote) {
       const nextHtml = buildAccountInnerHtml(a, state);
       if (card._lastHtml !== nextHtml) {
+        window.ReactBits?.unmountPixelCards?.(card);
         card.innerHTML = nextHtml;
         card._lastHtml = nextHtml;
+        window.ReactBits?.mountPixelCards?.(card);
       }
     }
 
@@ -1313,6 +1573,9 @@ function render(state) {
     : null;
   lastState = state;
   if (state?.rev) lastRev = state.rev;
+  if (!userPickedTokenRange && state?.settings?.tokenRange && state.settings.tokenRange in TOKEN_RANGE_LABELS) {
+    activeTokenRange = state.settings.tokenRange;
+  }
   if (prevById && Array.isArray(state?.accounts)) {
     for (const curr of state.accounts) {
       const prev = prevById.get(curr.id);
@@ -1322,6 +1585,7 @@ function render(state) {
     }
   }
   renderHeader(state);
+  renderTokenRangeBar(state);
   renderRefreshState(state);
 
   const s = state.settings || {};
@@ -1867,6 +2131,61 @@ if (window.ResizeObserver && dom.filterBar) {
   new ResizeObserver(() => moveFilterIndicator()).observe(dom.filterBar);
 }
 
+dom.tokenRangeBar?.addEventListener('click', (ev) => {
+  const chip = ev.target.closest('button.tr-chip[data-range]');
+  if (!chip) return;
+  const nextRange = chip.dataset.range;
+  if (!(nextRange in TOKEN_RANGE_LABELS) || nextRange === activeTokenRange) return;
+  activeTokenRange = nextRange;
+  userPickedTokenRange = true;
+  try { localStorage.setItem('ag_pool_token_range', nextRange); } catch { /* ignore */ }
+  if (lastState) {
+    renderHeader(lastState);
+    renderTokenRangeBar(lastState);
+    renderAccounts(lastState);
+  }
+  api('/api/settings', { tokenRange: nextRange }).catch(() => {});
+});
+
+dom.tokenRangeToggle?.addEventListener('click', () => {
+  tokenCardExpanded = !tokenCardExpanded;
+  if (lastState) {
+    renderTokenRangeBar(lastState);
+  } else {
+    dom.tokenRangeBar?.classList.toggle('is-expanded', tokenCardExpanded);
+    dom.tokenRangeToggle.setAttribute('aria-expanded', String(tokenCardExpanded));
+    dom.tokenRangeDetailWrap?.classList.toggle('is-open', tokenCardExpanded);
+    if (dom.tokenRangeExpandHint) dom.tokenRangeExpandHint.textContent = tokenCardExpanded ? '收起' : '明细';
+    if (tokenCardExpanded && dom.tokenRangeModels) {
+      window.ReactBits?.mountPixelCards?.(dom.tokenRangeModels);
+    }
+  }
+});
+
+dom.tokenRangeReset?.addEventListener('click', async (ev) => {
+  ev.stopPropagation();
+  const ok = await confirmInline({
+    title: '清空全部 Token 统计',
+    body: '确定要清空所有账号与模型的 Token 统计记录吗？',
+    confirmLabel: '清空',
+    danger: true,
+  });
+  if (!ok) return;
+  dom.tokenRangeReset.disabled = true;
+  try {
+    const r = await api('/api/token-usage/reset', {});
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      toast('已清空全部模型 Token 统计', 'ok');
+    } else {
+      toast(r.error || '清空失败', 'error');
+    }
+  } finally {
+    dom.tokenRangeReset.disabled = false;
+  }
+});
+
 dom.sortBtn.addEventListener('click', () => {
   sortIdx = (sortIdx + 1) % SORT_MODES.length;
   dom.sortLabel.textContent = SORT_MODES[sortIdx].label;
@@ -1896,7 +2215,9 @@ dom.accounts.addEventListener('click', async (ev) => {
       const path = btn.querySelector('path');
       if (path) path.setAttribute('d', willOpen ? 'M3.5 8.5 7 5l3.5 3.5' : 'M3.5 5.5 7 9l3.5-3.5');
       btn.title = willOpen ? '收起详情' : '详情与备注';
-      cardEl._lastHtml = cardEl.innerHTML;
+      if (willOpen) window.ReactBits?.mountPixelCards?.(wrap);
+      const acctObj = lastState?.accounts?.find((x) => x.id === id);
+      cardEl._lastHtml = acctObj && lastState ? buildAccountInnerHtml(acctObj, lastState) : null;
     } else if (lastState) {
       renderAccounts(lastState);
     }
@@ -1993,6 +2314,26 @@ dom.accounts.addEventListener('click', async (ev) => {
     } else if (!r.ok) {
       if (acct) { acct.note = prevNote; renderAccounts(lastState); }
       toast(r.error || '备注保存失败', 'error');
+    }
+    return;
+  }
+
+  if (act === 'reset-tokens') {
+    const acct = (lastState?.accounts || []).find((x) => x.id === id);
+    const ok = await confirmInline({
+      title: '清零 Token 统计',
+      body: `确定要清空 ${acct?.email || '此账号'} 的全部模型 Token 统计记录吗？`,
+      confirmLabel: '清零',
+      danger: true,
+    });
+    if (!ok) return;
+    const r = await api('/api/token-usage/reset', { id });
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      toast(`已清零 ${acct?.email || '账号'} 的 Token 统计`, 'ok');
+    } else {
+      toast(r.error || '清零失败', 'error');
     }
     return;
   }
@@ -2286,8 +2627,7 @@ dom.addSubmit.addEventListener('click', async () => {
 
 // ------------------------------------------------------------ diagnostics
 
-dom.diagBtn.addEventListener('click', async () => {
-  openPanel(dom.diagOverlay);
+async function loadDiagnostics() {
   dom.diagBody.innerHTML = '<div class="muted">正在收集诊断数据…</div>';
   const r = await api('/api/diagnostics');
   if (!r.ok) {
@@ -2296,15 +2636,24 @@ dom.diagBtn.addEventListener('click', async () => {
   }
   const cache = r.dpapiCache || {};
   const rh = r.relayHealth || {};
+  const tu = r.tokenUsageByRange?.all || r.tokenUsage || {};
+  const tuCur = r.tokenUsageByRange?.[activeTokenRange] || tu;
+  const rangeLabel = TOKEN_RANGE_LABELS[activeTokenRange] || '永久';
   const envDesc = r.env?.isRemoteSsh
     ? `SSH 远程 (${r.env.hostname || r.env.platform})`
     : `本地 (${r.env?.platform || 'win32'})`;
+  const tokSummaryText = tu.totalTokens
+    ? (activeTokenRange === 'all'
+      ? `${fmtTokens(tu.totalTokens)}（${tu.modelCount || 0} 个模型 · ${tu.requests || 0} 次）`
+      : `${rangeLabel} ${fmtTokens(tuCur.totalTokens || 0)} / 永久 ${fmtTokens(tu.totalTokens)}（${tu.modelCount || 0} 个模型 · ${tu.requests || 0} 次）`)
+    : '暂无记录';
   const rows = [
     ['运行环境', envDesc],
     ['账号数量', `${r.poolCount ?? 0}`],
     ['多对话路由', `${r.multiConversationMode === 'shared' ? '全局共享' : '独立分流'}（绑定 ${r.bindingsCount ?? 0} 个）`],
     ['中继状态', r.relay?.active ? `热切换在线 :${r.relay.port}` : (r.relay?.listening ? '就绪未接入' : '未启用')],
     ['中继转发数', `${rh.stats?.requests ?? 0} 次（切号 ${rh.stats?.switched ?? 0}）`],
+    ['累计 Token', tokSummaryText],
     ['密钥缓存', `${cache.size ?? 0} 项 · 命中 ${cache.hits ?? 0} / 穿透 ${cache.misses ?? 0}`],
     ['本机凭据登录', r.backend?.credential?.email || '未读取'],
     ['内置代理引擎', r.proxy?.core?.running ? `mihomo ${r.proxy.core.version || ''} :${r.proxy.core.ctrlPort} (${r.proxy.nodeCount} 节点)` : (r.proxy?.core?.installed ? `已安装 (${r.proxy.nodeCount} 节点)` : '未安装')],
@@ -2315,6 +2664,35 @@ dom.diagBtn.addEventListener('click', async () => {
   dom.diagBody.innerHTML = rows.map(([k, v]) =>
     `<div class="diag-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`
   ).join('');
+}
+
+dom.diagBtn.addEventListener('click', () => {
+  openPanel(dom.diagOverlay);
+  loadDiagnostics();
+});
+
+dom.diagResetTokens?.addEventListener('click', async () => {
+  const ok = await confirmInline({
+    title: '清空全部 Token 统计',
+    body: '确定要清空所有账号与模型的 Token 统计记录吗？',
+    confirmLabel: '清空',
+    danger: true,
+  });
+  if (!ok) return;
+  dom.diagResetTokens.disabled = true;
+  try {
+    const r = await api('/api/token-usage/reset', {});
+    if (r.ok && r.state) {
+      reqGen++;
+      render(r.state);
+      await loadDiagnostics();
+      toast('已清空全部模型 Token 统计', 'ok');
+    } else {
+      toast(r.error || '清空失败', 'error');
+    }
+  } finally {
+    dom.diagResetTokens.disabled = false;
+  }
 });
 
 dom.diagClose.addEventListener('click', () => closePanel(dom.diagOverlay));

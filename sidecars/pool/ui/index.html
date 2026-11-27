@@ -219,22 +219,134 @@
 
     <!-- ------------------------------------------------------------ toolbar -->
     <div class="toolbar">
-      <div id="filter-bar" class="filter-bar" role="tablist" aria-label="筛选账号">
+      <div
+        id="filter-bar"
+        class="filter-bar rb-glass-surface"
+        data-rb-glass="1"
+        data-gs-radius="999"
+        data-gs-distortion="-68"
+        data-gs-displace="0.35"
+        data-gs-blur="8"
+        data-gs-border-width="0.06"
+        data-gs-bg-opacity="0.22"
+        data-gs-light-bg-opacity="0.4"
+        data-gs-saturation="1.35"
+        data-gs-red="0"
+        data-gs-green="4"
+        data-gs-blue="8"
+        role="tablist"
+        aria-label="筛选账号"
+      >
         <span id="filter-indicator" class="filter-indicator" aria-hidden="true"></span>
-        <button class="chip is-active" data-filter="all" role="tab" aria-selected="true">全部 <span class="chip-n" data-count="all">0</span></button>
-        <button class="chip" data-filter="ready" role="tab" aria-selected="false">可用 <span class="chip-n" data-count="ready">0</span></button>
-        <button class="chip" data-filter="pro" role="tab" aria-selected="false">Neon <span class="chip-n" data-count="pro">0</span></button>
-        <button class="chip" data-filter="issue" role="tab" aria-selected="false">异常 <span class="chip-n" data-count="issue">0</span></button>
+        <button class="chip is-active" data-filter="all" type="button" role="tab" aria-selected="true"><span class="chip-label">全部</span><span class="chip-n" data-count="all">0</span></button>
+        <button class="chip" data-filter="ready" type="button" role="tab" aria-selected="false"><span class="chip-label">可用</span><span class="chip-n" data-count="ready">0</span></button>
+        <button class="chip" data-filter="pro" type="button" role="tab" aria-selected="false"><span class="chip-label">Neon</span><span class="chip-n" data-count="pro">0</span></button>
+        <button class="chip" data-filter="issue" type="button" role="tab" aria-selected="false"><span class="chip-label">异常</span><span class="chip-n" data-count="issue">0</span></button>
       </div>
       <div class="toolbar-right">
-        <button id="sort-btn" class="chip chip-sort" title="切换排序方式">
+        <button
+          id="sort-btn"
+          class="chip chip-sort rb-glass-surface"
+          data-rb-glass="1"
+          data-gs-radius="999"
+          data-gs-distortion="-60"
+          data-gs-displace="0.3"
+          data-gs-blur="7"
+          data-gs-border-width="0.07"
+          data-gs-bg-opacity="0.22"
+          data-gs-light-bg-opacity="0.4"
+          data-gs-saturation="1.35"
+          data-gs-red="0"
+          data-gs-green="4"
+          data-gs-blue="8"
+          type="button"
+          title="切换排序方式"
+        >
           <svg viewBox="0 0 14 14" width="11" height="11" aria-hidden="true">
             <path d="M4.5 2.5v9m0 0-2-2m2 2 2-2M9.5 11.5v-9m0 0-2 2m2-2 2 2" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span id="sort-label">默认</span>
+          <span id="sort-label" class="chip-label">默认</span>
         </button>
       </div>
     </div>
+
+    <section
+      id="token-range-bar"
+      class="reflective-card token-range-bar token-rc"
+      data-reflective-card="1"
+      data-rc-tint="#7c3aed"
+      data-rc-light-tint="#e4dcff"
+      data-rc-metalness="0.8"
+      data-rc-roughness="0.3"
+      data-rc-blur="6"
+      data-rc-shine="1"
+      data-rc-glare="0.5"
+      data-rc-bevel="2.5"
+      data-rc-radius="16"
+      data-rc-tilt="6"
+      role="region"
+      aria-label="Token 用量统计"
+    >
+      <div class="reflective-card__body">
+        <canvas class="reflective-card__canvas" aria-hidden="true"></canvas>
+        <div class="reflective-card__content token-rc__content">
+          <div class="reflective-card__header token-rc__header">
+            <span class="reflective-card__badge token-rc__badge">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M8 1.5 9.8 5.7 14.3 6.3 11 9.4l.8 4.4L8 11.7l-3.8 2.1.8-4.4-3.3-3.1 4.5-.6L8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+              </svg>
+              <span>Token 用量</span>
+            </span>
+            <span class="reflective-card__status token-rc__status">
+              <span class="reflective-card__dot" aria-hidden="true"></span>
+              <span id="token-range-meta">永久 · 待记录</span>
+            </span>
+          </div>
+
+          <button
+            id="token-range-toggle"
+            class="token-rc__readout token-rc__toggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="token-range-detail-wrap"
+            title="点击展开或收起各模型 Token 用量明细"
+          >
+            <div class="token-rc__metric">
+              <span id="token-range-total" class="token-range-total">0 tok</span>
+              <span id="token-range-sub" class="token-range-sub">永久内暂无模型调用记录</span>
+            </div>
+            <span class="token-rc__toggle-right">
+              <span id="token-range-expand-hint" class="token-rc__hint">明细</span>
+              <span class="reflective-card__tile token-rc__emblem" aria-hidden="true">
+                <svg class="token-rc__chev" viewBox="0 0 16 16" width="14" height="14">
+                  <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+            </span>
+          </button>
+
+          <div class="token-range-tabs token-rc__tabs" role="tablist" aria-label="Token 统计时间范围">
+            <button class="tr-chip" data-range="5h" type="button" role="tab" aria-selected="false">5h</button>
+            <button class="tr-chip" data-range="7d" type="button" role="tab" aria-selected="false">一周</button>
+            <button class="tr-chip" data-range="30d" type="button" role="tab" aria-selected="false">一月</button>
+            <button class="tr-chip is-active" data-range="all" type="button" role="tab" aria-selected="true">永久</button>
+          </div>
+
+          <div id="token-range-detail-wrap" class="collapse-wrap token-rc__detail-wrap">
+            <div class="collapse-inner">
+              <div class="token-rc__detail">
+                <div class="token-rc__detail-head">
+                  <span id="token-range-detail-title" class="token-rc__detail-title">各模型用量 · 永久</span>
+                  <button id="token-range-reset" class="mini danger hidden" type="button">清零</button>
+                </div>
+                <div id="token-range-models" class="detail-token-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <span class="reflective-card__rim" aria-hidden="true"></span>
+      </div>
+    </section>
 
     <div id="search-wrap" class="search-wrap hidden">
       <svg class="search-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
@@ -337,6 +449,7 @@
       </div>
       <div id="diag-body" class="diag-body">加载中…</div>
       <div class="dialog-actions">
+        <button id="diag-reset-tokens" class="btn" data-specular="1">清空 Token 统计</button>
         <button id="diag-export" class="btn" data-specular="1">导出脱敏 JSON</button>
       </div>
     </div>

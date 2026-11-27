@@ -25,6 +25,10 @@ import {
   resolveEffectiveProxyNode, resolveAppProxyUrl, resolveEffectiveAppProxyNode,
   proxiesFileFor, proxyRuntimeFileFor, invalidateMihomoAliveCache,
 } from './lib/proxy-manager.mjs';
+import {
+  loadTokenUsage, saveTokenUsage, recordTokenUsage, resetTokenUsage,
+  summarizePoolTokenUsage, summarizePoolTokenUsageByRange, attachUsageTap,
+} from './lib/token-usage.mjs';
 
 // ------------------------------------------------------------------ config
 
@@ -44,7 +48,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const RELAY_BUILD_ID = (() => {
   try {
     const h = createHash('sha256');
-    for (const rel of ['relay.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs']) {
+    for (const rel of ['relay.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs', 'lib/token-usage.mjs']) {
       h.update(rel);
       h.update(readFileSync(join(__dirname, rel)));
     }
@@ -120,6 +124,7 @@ const state = {
     requests: 0,
     lastProxyName: null,
   },
+  tokenUsage: null,
   stats: {
     requests: 0,
     switched: 0,
@@ -127,6 +132,33 @@ const state = {
     byAccount: {},
   },
 };
+
+let tokenUsageDirty = false;
+let tokenUsageFlushTimer = null;
+
+function flushTokenUsageNow() {
+  if (tokenUsageFlushTimer) {
+    clearTimeout(tokenUsageFlushTimer);
+    tokenUsageFlushTimer = null;
+  }
+  if (!tokenUsageDirty || !state.tokenUsage) return;
+  try {
+    saveTokenUsage(state.tokenUsage, state.dataDir);
+    tokenUsageDirty = false;
+  } catch (e) {
+    log(`failed to save token-usage.json: ${e?.message || e}`);
+  }
+}
+
+function scheduleTokenUsageFlush() {
+  tokenUsageDirty = true;
+  if (tokenUsageFlushTimer) return;
+  tokenUsageFlushTimer = setTimeout(() => {
+    tokenUsageFlushTimer = null;
+    flushTokenUsageNow();
+  }, 800);
+  tokenUsageFlushTimer.unref?.();
+}
 
 /** Access token cache: accountId -> { token, expiresAt } */
 const tokenCache = new Map();
@@ -798,7 +830,33 @@ const server = createServer(async (req, res) => {
         disabled: Boolean(a.disabled),
       })),
       stats: state.stats,
+      tokenUsageUpdatedAt: state.tokenUsage?.updatedAt ?? null,
+      tokenUsageSummary: summarizePoolTokenUsage(state.tokenUsage),
+      tokenUsageByRange: summarizePoolTokenUsageByRange(state.tokenUsage),
       affinitySize: affinity.size,
+    }));
+    return;
+  }
+
+  if (path === '/__pool/token-usage/reset' && req.method === 'POST') {
+    const ra = String(req.socket?.remoteAddress || '');
+    const isLocal = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
+    if (!isLocal) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'loopback only' }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let body = {};
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { /* ignore */ }
+    const targetId = body.accountId ? String(body.accountId) : null;
+    relayResetTokenUsage(targetId);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      accountId: targetId,
+      summary: summarizePoolTokenUsage(state.tokenUsage),
     }));
     return;
   }
@@ -1117,6 +1175,28 @@ const server = createServer(async (req, res) => {
       const respHeaders = { ...(r.headers ?? {}) };
       delete respHeaders['set-cookie'];
 
+      if (r.status >= 200 && r.status < 300 && /generateContent|streamGenerateContent/i.test(path)) {
+        attachUsageTap(r.stream, {
+          path,
+          headers: r.headers,
+          requestModel: modelId,
+          onUsage: ({ model, usage }) => {
+            if (!state.tokenUsage) state.tokenUsage = loadTokenUsage(state.dataDir);
+            recordTokenUsage(state.tokenUsage, {
+              accountId: account.id,
+              email: account.email,
+              model,
+              usage,
+            });
+            const accStat = state.stats.byAccount[account.id];
+            if (accStat) accStat.totalTokens = (accStat.totalTokens || 0) + usage.totalTokens;
+            tokenUsageDirty = true;
+            flushTokenUsageNow();
+            log(`tokens ${account.email} ${model}: in=${usage.inputTokens} out=${usage.outputTokens}${usage.thoughtTokens ? ` think=${usage.thoughtTokens}` : ''}${usage.cachedTokens ? ` cache=${usage.cachedTokens}` : ''} total=${usage.totalTokens}`);
+          },
+        });
+      }
+
       res.once('close', () => {
         releaseInFlight();
         if (!res.writableEnded) r.stream?.destroy();
@@ -1405,6 +1485,7 @@ export async function startRelay({
   onLog = null,
 } = {}) {
   state.dataDir = dataDir || DATA_DIR;
+  state.tokenUsage = loadTokenUsage(state.dataDir);
   try {
     state.proxyStore = loadProxyStore(state.dataDir);
     state.proxyRuntime = readProxyRuntime(state.dataDir);
@@ -1480,6 +1561,7 @@ export async function startRelay({
 
 export async function stopRelay() {
   if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; }
+  flushTokenUsageNow();
   const closers = [];
   if (server.listening) closers.push(new Promise((resolve) => server.close(resolve)));
   if (appProxyServer.listening) closers.push(new Promise((resolve) => appProxyServer.close(resolve)));
@@ -1576,6 +1658,21 @@ export async function remoteBindConversation(url, conversationId, accountId = nu
   }
 }
 
+export async function remoteResetTokenUsage(url, accountId = null) {
+  try {
+    const r = await fetch(`${url.replace(/\/$/, '')}/__pool/token-usage/reset`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ accountId: accountId || null }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const j = await r.json().catch(() => ({}));
+    return { ok: r.ok && j.ok !== false, ...j };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
 export function relayStatus() {
   const activeConvs = [];
   const seen = new Set();
@@ -1613,6 +1710,9 @@ export function relayStatus() {
     inFlightByAccount: Object.fromEntries(state.inFlightByAccount),
     activeConversations: activeConvs,
     stats: state.stats,
+    tokenUsageUpdatedAt: state.tokenUsage?.updatedAt ?? null,
+    tokenUsageSummary: summarizePoolTokenUsage(state.tokenUsage),
+    tokenUsageByRange: summarizePoolTokenUsageByRange(state.tokenUsage),
     affinitySize: affinity.size,
   };
 }
@@ -1666,6 +1766,20 @@ export function relaySetActive(accountId) {
   return { ok: true, email: acct.email, previousId: previous };
 }
 
+export function relayResetTokenUsage(accountId = null) {
+  if (!state.tokenUsage) state.tokenUsage = loadTokenUsage(state.dataDir);
+  resetTokenUsage(state.tokenUsage, { accountId: accountId || null });
+  tokenUsageDirty = true;
+  flushTokenUsageNow();
+  if (accountId && state.stats.byAccount[accountId]) {
+    state.stats.byAccount[accountId].totalTokens = 0;
+  } else if (!accountId) {
+    for (const st of Object.values(state.stats.byAccount)) st.totalTokens = 0;
+  }
+  log(`token usage reset (${accountId ? `account=${accountId}` : 'all'})`);
+  return { ok: true, accountId: accountId || null };
+}
+
 export function relayUnbanAccounts(accountIds = []) {
   const list = Array.isArray(accountIds) ? accountIds : [accountIds];
   let unbanned = 0;
@@ -1691,10 +1805,20 @@ export function relayActiveId() {
   return state.activeId;
 }
 
+process.on('beforeExit', () => flushTokenUsageNow());
+
 const invokedDirectly = process.argv[1] && /relay\.mjs$/.test(process.argv[1]);
 if (invokedDirectly) {
-  process.on('SIGTERM', () => { log('SIGTERM'); process.exit(0); });
-  process.on('SIGINT', () => { log('SIGINT'); process.exit(0); });
+  process.on('SIGTERM', () => {
+    log('SIGTERM');
+    flushTokenUsageNow();
+    process.exit(0);
+  });
+  process.on('SIGINT', () => {
+    log('SIGINT');
+    flushTokenUsageNow();
+    process.exit(0);
+  });
   process.on('uncaughtException', (e) => log(`uncaught: ${e?.stack || e}`));
   process.on('unhandledRejection', (e) => log(`unhandled: ${e?.stack || e}`));
 

@@ -205,8 +205,14 @@ async function main() {
   }, 5000);
   watchdog.unref?.();
 
-  process.on('SIGTERM', () => { console.log('SIGTERM'); process.exit(0); });
-  process.on('SIGINT', () => { console.log('SIGINT'); process.exit(0); });
+  process.on('SIGTERM', () => {
+    console.log('SIGTERM');
+    stopRelay().catch(() => {}).finally(() => process.exit(0));
+  });
+  process.on('SIGINT', () => {
+    console.log('SIGINT');
+    stopRelay().catch(() => {}).finally(() => process.exit(0));
+  });
 
   // An unhandled error inside a request handler must not take the relay down
   // with it: log and keep serving.

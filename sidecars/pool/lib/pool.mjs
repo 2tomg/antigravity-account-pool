@@ -69,6 +69,7 @@ function emptyPool() {
       monitoredBuckets: ['gemini-5h', 'gemini-weekly'],
       preferTierBonus: { ULTRA: 2000, PRO: 1000 },
       multiConversationMode: 'isolate',
+      tokenRange: 'all',
     },
     conversationBindings: {},
     accounts: [],
@@ -105,6 +106,9 @@ export function loadPool() {
     pool.settings = { ...emptyPool().settings, ...(raw.settings || {}) };
     if (pool.settings.multiConversationMode !== 'shared') {
       pool.settings.multiConversationMode = 'isolate';
+    }
+    if (!['5h', '7d', '30d', 'all'].includes(pool.settings.tokenRange)) {
+      pool.settings.tokenRange = 'all';
     }
     pool.accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
     pruneConversationBindings(pool);

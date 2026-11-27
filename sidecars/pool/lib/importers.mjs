@@ -14,6 +14,7 @@ import { join } from 'node:path';
 
 import { readCredential } from './cred.mjs';
 import { emailFromToken } from './pool.mjs';
+import { publicAccountTokenUsage, summarizePoolTokenUsageByRange } from './token-usage.mjs';
 
 export const DEFAULT_SUB2API_DIR = process.env.SUB2API_DIR || null;
 export const DEFAULT_TOOLS_DIR = join(homedir(), '.antigravity_tools');
@@ -373,12 +374,18 @@ export function parseManualInput(rawText) {
  * Produce a sanitized pool snapshot (no tokenCipher, no secrets) for diagnostics
  * or configuration backup.
  */
-export function buildSanitizedExport(pool, proxyStore = null) {
+export function buildSanitizedExport(pool, proxyStore = null, tokenUsageStore = null) {
+  const nowMs = Date.now();
   return {
-    exportedAt: new Date().toISOString(),
+    exportedAt: new Date(nowMs).toISOString(),
     version: pool?.version ?? 2,
     activeId: pool?.activeId ?? null,
     settings: pool?.settings ?? {},
+    tokenUsage: tokenUsageStore ? {
+      version: tokenUsageStore.version ?? 2,
+      updatedAt: tokenUsageStore.updatedAt ?? null,
+      summaryByRange: summarizePoolTokenUsageByRange(tokenUsageStore, { nowMs }),
+    } : undefined,
     proxySummary: proxyStore ? {
       globalProxyId: proxyStore.globalProxyId ?? null,
       nodeCount: (proxyStore.proxies || []).length,
@@ -408,6 +415,7 @@ export function buildSanitizedExport(pool, proxyStore = null) {
       addedAt: a.addedAt ?? null,
       lastUsedAt: a.lastUsedAt ?? null,
       tokenMeta: a.tokenMeta ?? null,
+      tokenUsage: tokenUsageStore ? publicAccountTokenUsage(tokenUsageStore, a.id, { range: 'all', nowMs }) : null,
       quota: {
         fetchedAt: a.quota?.fetchedAt ?? null,
         headroomPct: a.quota?.headroomPct ?? null,
