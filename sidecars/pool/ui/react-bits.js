@@ -509,15 +509,29 @@ void main() {
       wake();
     };
 
+    let resizeTimer = 0;
+    let needsMeasure = false;
     const resizeObserver = new ResizeObserver(() => {
-      if (measure() && gl && state.ready) draw();
-      wake();
+      needsMeasure = true;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      if (destroyed || !visible) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = 0;
+        if (destroyed || !visible) return;
+        needsMeasure = false;
+        if (measure() && gl && state.ready) draw();
+        wake();
+      }, 140);
     });
     resizeObserver.observe(button);
 
     const intersection = new IntersectionObserver((entries) => {
       visible = entries.some((entry) => entry.isIntersecting);
       if (visible) {
+        if (needsMeasure && !resizeTimer) {
+          needsMeasure = false;
+          if (measure() && gl && state.ready) draw();
+        }
         last = 0;
         wake();
       }
@@ -544,6 +558,8 @@ void main() {
       },
       destroy() {
         destroyed = true;
+        clearTimeout(resizeTimer);
+        resizeTimer = 0;
         cancelAnimationFrame(raf);
         resizeObserver.disconnect();
         intersection.disconnect();
@@ -950,6 +966,7 @@ void main() {
     let alive = true;
     let visible = true;
     let resizePending = false;
+    let resizeTimer = 0;
 
     const toRgb = (value, fallback) => {
       if (!probeCtx || !value) return fallback;
@@ -1313,7 +1330,7 @@ void main() {
 
     const frame = (now) => {
       raf = 0;
-      if (resizePending) {
+      if (resizePending && !resizeTimer) {
         resizePending = false;
         applyResize();
       }
@@ -1402,7 +1419,17 @@ void main() {
 
     const resizeObserver = new ResizeObserver(() => {
       resizePending = true;
-      wake();
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = 0;
+        if (!alive || !visible || document.hidden) return;
+        if (resizePending) {
+          resizePending = false;
+          applyResize();
+          if (state.ready || state.bursts.length) wake();
+          else blank();
+        }
+      }, 180);
     });
     resizeObserver.observe(container);
 
@@ -1422,6 +1449,8 @@ void main() {
       },
       destroy() {
         alive = false;
+        clearTimeout(resizeTimer);
+        resizeTimer = 0;
         cancelAnimationFrame(raf);
         resizeObserver.disconnect();
         window.removeEventListener('pointermove', onPointerMove);
@@ -2480,6 +2509,11 @@ void main() {
       if (Math.abs(floatGoal - motion.float) < 0.001) motion.float = floatGoal;
 
       const active = activePointer || hovered || pressed || !springIdle || introProgress < 1;
+      if (document.documentElement.classList.contains('is-resizing')) {
+        lastTime = now;
+        frameId = requestAnimationFrame(tick);
+        return;
+      }
       if (active || now - lastOrbitDraw >= 28) {
         lastOrbitDraw = now;
         applyGrow();
@@ -2563,8 +2597,9 @@ void main() {
     });
     observer.observe(root);
 
-    const resizeObserver = new ResizeObserver(() => {
-      size = root.offsetHeight || 40;
+    const resizeObserver = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect?.height;
+      if (h > 0) size = h;
     });
     resizeObserver.observe(root);
 
@@ -3016,6 +3051,7 @@ void main() {
     let lost = false;
     let destroyed = false;
     let resizePending = false;
+    let resizeTimer = 0;
 
     const write = () => {
       const effTilt = root.classList.contains('is-expanded')
@@ -3177,7 +3213,13 @@ void main() {
     canvas.addEventListener('webglcontextlost', onLost);
     canvas.addEventListener('webglcontextrestored', onRestored);
 
-    const resizeObserver = new ResizeObserver(() => resize());
+    const resizeObserver = new ResizeObserver(() => {
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = 0;
+        if (!destroyed) resize();
+      }, 140);
+    });
     resizeObserver.observe(body);
     resize();
 
@@ -3214,6 +3256,8 @@ void main() {
       },
       destroy() {
         destroyed = true;
+        clearTimeout(resizeTimer);
+        resizeTimer = 0;
         cancelAnimationFrame(raf);
         raf = 0;
         resizeObserver.disconnect();
@@ -3311,6 +3355,7 @@ void main() {
 
     const injected = [];
     let resizeObserver = null;
+    let resizeTimer = 0;
     let feImage = null;
     let lastMapKey = '';
 
@@ -3411,7 +3456,13 @@ void main() {
 
       updateMap();
       if (window.ResizeObserver) {
-        resizeObserver = new ResizeObserver(() => updateMap());
+        resizeObserver = new ResizeObserver(() => {
+          if (resizeTimer) clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(() => {
+            resizeTimer = 0;
+            updateMap();
+          }, 150);
+        });
         resizeObserver.observe(el);
       }
     } else {
@@ -3432,6 +3483,8 @@ void main() {
         updateMap();
       },
       destroy() {
+        clearTimeout(resizeTimer);
+        resizeTimer = 0;
         resizeObserver?.disconnect();
         resizeObserver = null;
         for (const node of injected) node.remove();
@@ -3680,6 +3733,9 @@ void main() {
       introAt: -1,
     };
 
+    let resizeTimer = 0;
+    let needsRebuild = false;
+
     const schedule = () => {
       const span = settings.revealDuration / 1000;
       let far = 1;
@@ -3904,9 +3960,12 @@ void main() {
       state.last = now;
       state.dt = dt;
       state.time += dt;
-      if (!build()) {
-        state.last = 0;
-        return;
+      if (state.count === 0 || (needsRebuild && !resizeTimer)) {
+        needsRebuild = false;
+        if (!build()) {
+          state.last = 0;
+          return;
+        }
       }
 
       if (state.introAt >= 0 && state.time >= state.introAt) {
@@ -4049,10 +4108,19 @@ void main() {
 
     const resizeObserver = window.ResizeObserver
       ? new ResizeObserver(() => {
-          if (build()) {
-            maybeStartIntro();
-            wake();
-          }
+          needsRebuild = true;
+          if (resizeTimer) clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(() => {
+            resizeTimer = 0;
+            if (!state.alive) return;
+            if (state.active || state.hovering || state.pulses.length > 0 || !introStarted) {
+              needsRebuild = false;
+              if (build()) {
+                maybeStartIntro();
+                wake();
+              }
+            }
+          }, 160);
         })
       : null;
     resizeObserver?.observe(container);
@@ -4060,7 +4128,10 @@ void main() {
     const visibility = new IntersectionObserver((entries) => {
       state.visible = entries.some((entry) => entry.isIntersecting);
       if (state.visible) {
-        build();
+        if (state.count === 0 || (needsRebuild && !resizeTimer)) {
+          needsRebuild = false;
+          build();
+        }
         maybeStartIntro();
         wake();
       }
@@ -4074,11 +4145,14 @@ void main() {
       el: container,
       refreshTheme(isLight) {
         applyThemePalette(Boolean(isLight));
+        needsRebuild = false;
         build();
         wake();
       },
       destroy() {
         state.alive = false;
+        clearTimeout(resizeTimer);
+        resizeTimer = 0;
         cancelAnimationFrame(state.raf);
         state.raf = 0;
         resizeObserver?.disconnect();

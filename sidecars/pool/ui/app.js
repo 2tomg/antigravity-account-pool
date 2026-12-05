@@ -53,6 +53,12 @@ const dom = {
   pollSec: el('poll-sec'),
   cooldownSec: el('cooldown-sec'),
   saveAdvSettings: el('save-adv-settings'),
+  autopatchBanner: el('autopatch-banner'),
+  autopatchBannerText: el('autopatch-banner-text'),
+  autopatchApplyBtn: el('autopatch-apply-btn'),
+  autoPatchToggle: el('auto-patch-toggle'),
+  autopatchStatusText: el('autopatch-status-text'),
+  autopatchCheckBtn: el('autopatch-check-btn'),
   convCard: el('conv-card'),
   convToggle: el('conv-toggle'),
   convBadge: el('conv-badge'),
@@ -164,6 +170,7 @@ const SORT_MODES = [
 let sortIdx = 0;
 let searchQuery = '';
 const expandedIds = new Set();
+const exitingDeleteIds = new Set();
 const refreshingIds = new Set();
 
 const chevronDownSvg = '<svg class="gselect-chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.6 4.4 6 7.8l3.4-3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1196,6 +1203,7 @@ function renderAccounts(state) {
   const visible = getVisibleAccounts(allAccounts);
 
   if (!allAccounts.length) {
+    window.ReactBits?.unmountPixelCards?.(dom.accounts);
     dom.accounts.innerHTML = `<div class="empty glass-surface">
       还没有账号。<br>点下方「添加账号」通过浏览器授权或粘贴 Token 添加。
     </div>`;
@@ -1203,6 +1211,7 @@ function renderAccounts(state) {
   }
 
   if (!visible.length) {
+    window.ReactBits?.unmountPixelCards?.(dom.accounts);
     dom.accounts.innerHTML = `<div class="empty glass-surface">
       当前筛选条件下没有匹配的账号。
     </div>`;
@@ -1223,7 +1232,7 @@ function renderAccounts(state) {
 
   const keepIds = new Set(visible.map((a) => a.id));
   for (const [id, node] of existingMap) {
-    if (!keepIds.has(id) && !node.classList.contains('is-exiting')) {
+    if (!keepIds.has(id) && !exitingDeleteIds.has(id)) {
       window.ReactBits?.unmountPixelCards?.(node);
       node.remove();
       existingMap.delete(id);
@@ -1426,6 +1435,30 @@ function showProxyMsg(text, kind = 'ok') {
   dom.proxyMsg.classList.remove('hidden');
 }
 
+function formatProxyErrorBadge(err) {
+  const s = String(err || '').trim();
+  if (!s) return '—';
+  if (/reality\s+auth|authentication\s+failed|auth(?:entication)?\s*fail|unauthorized|invalid\s+user|forbidden|407/i.test(s)) {
+    return '认证失败';
+  }
+  if (/timeout|timed\s*out|deadline\s+exceeded|超时|abort/i.test(s)) {
+    return '超时';
+  }
+  if (/tls|x509|cert|handshake/i.test(s)) {
+    return '握手失败';
+  }
+  if (/no such host|dns|enotfound|eai_again|lookup/i.test(s)) {
+    return '解析失败';
+  }
+  if (/refused|reset|eof|unreachable|aborted|broken pipe|connect error|连接或握手失败|连接失败/i.test(s)) {
+    return '连接失败';
+  }
+  if (/内核/.test(s)) {
+    return '无内核';
+  }
+  return '测速失败';
+}
+
 function renderProxyCard(state) {
   if (!dom.proxyToggle) return;
   const nodes = state.proxies || [];
@@ -1540,7 +1573,7 @@ function renderProxyCard(state) {
     const latCls = ms === null || ms === undefined
       ? (n.lastError ? 'bad' : 'dim')
       : (ms <= 450 ? 'ok' : (ms <= 1200 ? 'warn' : 'bad'));
-    const latTxt = ms !== null && ms !== undefined ? `${ms}ms` : (n.lastError ? '超时' : '—');
+    const latTxt = ms !== null && ms !== undefined ? `${ms}ms` : (n.lastError ? formatProxyErrorBadge(n.lastError) : '—');
     const subBits = [
       `${n.server}:${n.port}`,
       n.listenerPort ? `:${n.listenerPort}` : null,
@@ -1549,22 +1582,60 @@ function renderProxyCard(state) {
 
     return `
       <div class="proxy-node-row ${isGlobal ? 'is-global' : ''}">
-        <div class="proxy-node-info">
+        <div class="proxy-node-head">
           <div class="proxy-node-top">
             <span class="proxy-proto">${esc(n.type)}</span>
             <span class="proxy-node-name" title="${esc(n.name)}">${esc(n.name)}</span>
           </div>
-          <span class="proxy-node-sub" title="${esc(n.lastError || subBits)}">${esc(subBits)}</span>
-        </div>
-        <div class="proxy-node-actions">
           <span class="proxy-latency ${latCls}" title="${esc(n.lastError || '')}">${esc(latTxt)}</span>
-          <button class="mini" type="button" data-node-act="test" data-node-id="${esc(n.id)}">测速</button>
-          <button class="mini ${isGlobal ? 'is-pinned' : ''}" type="button" data-node-act="global" data-node-id="${esc(n.id)}">${isGlobal ? '取消全局' : '全局'}</button>
-          <button class="mini danger" type="button" data-node-act="delete" data-node-id="${esc(n.id)}">删</button>
+        </div>
+        <div class="proxy-node-foot">
+          <span class="proxy-node-sub" title="${esc(n.lastError || subBits)}">${esc(subBits)}</span>
+          <div class="proxy-node-actions">
+            <button class="mini" type="button" data-node-act="edit" data-node-id="${esc(n.id)}">编辑</button>
+            <button class="mini" type="button" data-node-act="test" data-node-id="${esc(n.id)}">测速</button>
+            <button class="mini ${isGlobal ? 'is-pinned' : ''}" type="button" data-node-act="global" data-node-id="${esc(n.id)}">${isGlobal ? '取消全局' : '全局'}</button>
+            <button class="mini danger" type="button" data-node-act="delete" data-node-id="${esc(n.id)}">删</button>
+          </div>
         </div>
       </div>
     `;
   }).join('');
+}
+
+function renderPatchStatus(state) {
+  const s = state?.settings || {};
+  if (dom.autoPatchToggle) {
+    dom.autoPatchToggle.checked = s.autoPatchOnUpdate !== false;
+  }
+  const ps = state?.patchStatus;
+  if (!ps || !ps.installed) {
+    if (dom.autopatchStatusText) dom.autopatchStatusText.textContent = '未检测到本机桌面端安装';
+    dom.autopatchBanner?.classList.add('hidden');
+    return;
+  }
+  const verTxt = ps.version ? `v${ps.version}` : '桌面端';
+  const updTxt = ps.appUpdateEnabled ? '自动更新开启' : '自动更新冻结';
+  const patchTxt = ps.needsRepatch ? '待重打补丁' : 'ASAR + LS 补丁完整';
+  if (dom.autopatchStatusText) {
+    dom.autopatchStatusText.textContent = `${verTxt} · ${updTxt} · ${patchTxt}`;
+  }
+
+  const showBanner = Boolean(ps.needsRepatch || !ps.appUpdateEnabled);
+  if (dom.autopatchBanner) {
+    dom.autopatchBanner.classList.toggle('hidden', !showBanner);
+    if (showBanner && dom.autopatchBannerText && dom.autopatchApplyBtn) {
+      if (ps.needsRepatch) {
+        dom.autopatchBannerText.textContent = `${verTxt} 已更新，本地补丁待重新应用`;
+        dom.autopatchApplyBtn.textContent = '立即应用并重启';
+        dom.autopatchApplyBtn.dataset.mode = 'apply';
+      } else {
+        dom.autopatchBannerText.textContent = `${verTxt} 自动更新当前处于屏蔽状态`;
+        dom.autopatchApplyBtn.textContent = '恢复自动更新';
+        dom.autopatchApplyBtn.dataset.mode = 'enable-update';
+      }
+    }
+  }
 }
 
 function render(state) {
@@ -1585,6 +1656,7 @@ function render(state) {
     }
   }
   renderHeader(state);
+  renderPatchStatus(state);
   renderTokenRangeBar(state);
   renderRefreshState(state);
 
@@ -2010,7 +2082,9 @@ dom.proxyNodeList?.addEventListener('click', async (ev) => {
   const act = btn.dataset.nodeAct;
   btn.disabled = true;
   try {
-    if (act === 'test') {
+    if (act === 'edit') {
+      await openProxyEditDialog(id);
+    } else if (act === 'test') {
       const r = await api('/api/proxies/test', { id, checkIp: true });
       if (r.state) {
         reqGen++;
@@ -2045,6 +2119,557 @@ dom.proxyNodeList?.addEventListener('click', async (ev) => {
     btn.disabled = false;
   }
 });
+
+async function openProxyEditDialog(nodeId) {
+  const res = await api('/api/proxies/get', { id: nodeId });
+  if (!res.ok || !res.node) {
+    toast(res.error || '无法读取节点配置', 'error');
+    return;
+  }
+
+  const node = res.node;
+  const cfg = node.config && typeof node.config === 'object' ? { ...node.config } : {};
+  const initType = String(cfg.type || node.type || 'vless').toLowerCase();
+  const stdTypes = ['vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'tuic', 'socks5', 'http'];
+  const typeOpts = stdTypes.includes(initType) ? stdTypes : [initType, ...stdTypes];
+  const initNet = String(cfg.network || 'tcp').toLowerCase();
+  const netOpts = ['tcp', 'ws', 'grpc', 'h2', 'http', 'xhttp'];
+  const finalNetOpts = netOpts.includes(initNet) ? netOpts : [initNet, ...netOpts];
+
+  const initPath = cfg['ws-opts']?.path !== undefined
+    ? String(cfg['ws-opts'].path)
+    : (cfg['h2-opts']?.path !== undefined
+      ? String(cfg['h2-opts'].path)
+      : (cfg['xhttp-opts']?.path !== undefined
+        ? String(cfg['xhttp-opts'].path)
+        : (Array.isArray(cfg['http-opts']?.path) ? cfg['http-opts'].path.join(', ') : String(cfg['http-opts']?.path ?? ''))));
+
+  const wsHost = cfg['ws-opts']?.headers?.Host ?? cfg['ws-opts']?.headers?.host ?? '';
+  const h2Host = Array.isArray(cfg['h2-opts']?.host) ? cfg['h2-opts'].host.join(', ') : (cfg['h2-opts']?.host ?? '');
+  const httpHostRaw = cfg['http-opts']?.headers?.Host ?? cfg['http-opts']?.headers?.host ?? '';
+  const httpHost = Array.isArray(httpHostRaw) ? httpHostRaw.join(', ') : httpHostRaw;
+  const xhttpHost = cfg['xhttp-opts']?.host ?? '';
+  const initHost = String(wsHost || h2Host || httpHost || xhttpHost || '');
+  const initGrpc = String(cfg['grpc-opts']?.['grpc-service-name'] ?? '');
+  const initXhttpMode = String(cfg['xhttp-opts']?.mode ?? '');
+  const initSni = String(cfg.servername ?? cfg.sni ?? '');
+  const initAlpn = Array.isArray(cfg.alpn) ? cfg.alpn.join(', ') : String(cfg.alpn ?? '');
+  const initPbk = String(cfg['reality-opts']?.['public-key'] ?? '');
+  const initSid = String(cfg['reality-opts']?.['short-id'] ?? '');
+
+  const overlay = document.createElement('div');
+  overlay.className = 'dialog-overlay';
+  overlay.innerHTML = `
+    <div class="dialog glass-surface glass-modal proxy-edit-dialog" role="dialog" aria-modal="true" aria-labelledby="pe-title">
+      <div class="panel-head">
+        <h3 id="pe-title">编辑代理节点</h3>
+        <button id="pe-close" class="icon-btn" type="button" aria-label="关闭编辑">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="proxy-edit-body">
+        <div class="proxy-edit-grid">
+          <label class="proxy-edit-field proxy-edit-span2">
+            <span>节点名称</span>
+            <input id="pe-name" type="text" value="${esc(cfg.name ?? node.name ?? '')}" placeholder="节点显示名称">
+          </label>
+          <label class="proxy-edit-field">
+            <span>协议类型</span>
+            <select id="pe-type">
+              ${typeOpts.map((t) => `<option value="${esc(t)}" ${t === initType ? 'selected' : ''}>${esc(t.toUpperCase())}</option>`).join('')}
+            </select>
+          </label>
+          <label class="proxy-edit-field">
+            <span>端口</span>
+            <input id="pe-port" type="number" min="1" max="65535" step="1" value="${esc(String(cfg.port ?? node.port ?? 443))}">
+          </label>
+          <label class="proxy-edit-field proxy-edit-span2">
+            <span>服务器地址 (Domain / IP)</span>
+            <input id="pe-server" type="text" value="${esc(cfg.server ?? node.server ?? '')}" spellcheck="false" placeholder="example.com 或 1.2.3.4">
+          </label>
+
+          <label class="proxy-edit-field proxy-edit-span2" data-pe-types="vless,vmess,tuic">
+            <span>UUID</span>
+            <input id="pe-uuid" type="text" value="${esc(cfg.uuid ?? '')}" spellcheck="false" placeholder="用户 UUID">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="socks5,http">
+            <span>用户名 (可选)</span>
+            <input id="pe-username" type="text" value="${esc(cfg.username ?? '')}" spellcheck="false" placeholder="留空无认证">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="trojan,ss,hysteria2,tuic,socks5,http">
+            <span>密码 (Password)</span>
+            <input id="pe-password" type="text" value="${esc(cfg.password ?? '')}" spellcheck="false" placeholder="连接密码">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vmess,ss">
+            <span>加密方式 (Cipher)</span>
+            <input id="pe-cipher" type="text" value="${esc(cfg.cipher ?? '')}" spellcheck="false" placeholder="auto / aes-256-gcm">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vmess">
+            <span>AlterID</span>
+            <input id="pe-alter-id" type="number" min="0" max="65535" step="1" value="${esc(cfg.alterId !== undefined && cfg.alterId !== null ? String(cfg.alterId) : '')}" placeholder="0">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vless">
+            <span>Flow (可选)</span>
+            <input id="pe-flow" type="text" value="${esc(cfg.flow ?? '')}" spellcheck="false" placeholder="xtls-rprx-vision">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="hysteria2">
+            <span>混淆 (Obfs)</span>
+            <input id="pe-obfs" type="text" value="${esc(cfg.obfs ?? '')}" spellcheck="false" placeholder="salamander">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="hysteria2">
+            <span>混淆密码</span>
+            <input id="pe-obfs-pass" type="text" value="${esc(cfg['obfs-password'] ?? '')}" spellcheck="false">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="tuic">
+            <span>拥塞控制</span>
+            <input id="pe-congestion" type="text" value="${esc(cfg['congestion-controller'] ?? '')}" spellcheck="false" placeholder="bbr">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="tuic">
+            <span>UDP 模式</span>
+            <input id="pe-udp-mode" type="text" value="${esc(cfg['udp-relay-mode'] ?? '')}" spellcheck="false" placeholder="native">
+          </label>
+
+          <label class="proxy-edit-field" data-pe-types="vless,vmess,trojan,hysteria2,tuic,socks5,http">
+            <span>SNI / ServerName</span>
+            <input id="pe-sni" type="text" value="${esc(initSni)}" spellcheck="false" placeholder="伪装域名 / SNI">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vless,vmess,trojan">
+            <span>uTLS 指纹</span>
+            <input id="pe-fp" type="text" value="${esc(cfg['client-fingerprint'] ?? '')}" spellcheck="false" placeholder="chrome">
+          </label>
+          <label class="proxy-edit-field proxy-edit-span2" data-pe-types="vless,vmess,trojan,hysteria2,tuic">
+            <span>ALPN (逗号分隔)</span>
+            <input id="pe-alpn" type="text" value="${esc(initAlpn)}" spellcheck="false" placeholder="h2, http/1.1">
+          </label>
+
+          <label class="proxy-edit-field" data-pe-types="vless">
+            <span>Reality Public Key</span>
+            <input id="pe-pbk" type="text" value="${esc(initPbk)}" spellcheck="false" placeholder="公钥">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vless">
+            <span>Reality Short ID</span>
+            <input id="pe-sid" type="text" value="${esc(initSid)}" spellcheck="false" placeholder="short-id">
+          </label>
+
+          <label class="proxy-edit-field" data-pe-types="vless,vmess,trojan">
+            <span>传输协议 (Network)</span>
+            <select id="pe-network">
+              ${finalNetOpts.map((n) => `<option value="${esc(n)}" ${n === initNet ? 'selected' : ''}>${esc(n.toUpperCase())}</option>`).join('')}
+            </select>
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vless,vmess,trojan" data-pe-nets="ws,h2,http,xhttp">
+            <span>Host / 伪装域名</span>
+            <input id="pe-host" type="text" value="${esc(initHost)}" spellcheck="false" placeholder="example.com">
+          </label>
+          <label class="proxy-edit-field proxy-edit-span2" data-pe-types="vless,vmess,trojan" data-pe-nets="ws,h2,http,xhttp">
+            <span>Path (路径)</span>
+            <input id="pe-path" type="text" value="${esc(initPath)}" spellcheck="false" placeholder="/">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vless,vmess,trojan" data-pe-nets="grpc">
+            <span>gRPC ServiceName</span>
+            <input id="pe-grpc-service" type="text" value="${esc(initGrpc)}" spellcheck="false" placeholder="serviceName">
+          </label>
+          <label class="proxy-edit-field" data-pe-types="vless,vmess,trojan" data-pe-nets="xhttp">
+            <span>XHTTP 模式 (Mode)</span>
+            <input id="pe-xhttp-mode" type="text" value="${esc(initXhttpMode)}" spellcheck="false" placeholder="auto / packet-up / stream-up">
+          </label>
+        </div>
+
+        <div class="proxy-edit-checks">
+          <label class="proxy-edit-check" data-pe-types="vless,vmess,socks5,http">
+            <input id="pe-tls" type="checkbox" ${cfg.tls ? 'checked' : ''}>
+            <span>启用 TLS</span>
+          </label>
+          <label class="proxy-edit-check" data-pe-types="vless">
+            <input id="pe-reality-mlkem" type="checkbox" ${cfg['reality-opts']?.['support-x25519mlkem768'] !== false ? 'checked' : ''}>
+            <span>Reality MLKEM768</span>
+          </label>
+          <label class="proxy-edit-check" data-pe-types="vless,vmess,trojan,hysteria2,tuic,socks5,http">
+            <input id="pe-skip-cert" type="checkbox" ${cfg['skip-cert-verify'] ? 'checked' : ''}>
+            <span>跳过证书校验</span>
+          </label>
+          <label class="proxy-edit-check">
+            <input id="pe-udp" type="checkbox" ${cfg.udp ? 'checked' : ''}>
+            <span>启用 UDP</span>
+          </label>
+        </div>
+
+        <details class="advanced proxy-edit-raw">
+          <summary>高级：原始 Mihomo 节点 JSON 配置</summary>
+          <div class="proxy-edit-raw-body">
+            <div class="proxy-edit-raw-head">
+              <span class="hint">修改后将以 JSON 为准覆盖节点参数</span>
+              <button id="pe-raw-sync" class="mini" type="button">从表单重生成</button>
+            </div>
+            <textarea id="pe-raw-json" rows="6" spellcheck="false"></textarea>
+          </div>
+        </details>
+
+        <p id="pe-msg" class="msg proxy-edit-msg hidden"></p>
+      </div>
+
+      <div class="dialog-actions proxy-edit-actions">
+        <button id="pe-cancel" class="btn" type="button">取消</button>
+        <button id="pe-save-test" class="btn" type="button">保存并测速</button>
+        <button id="pe-save" class="btn btn-primary" type="button">保存</button>
+      </div>
+    </div>`;
+
+  const q = (sel) => overlay.querySelector(sel);
+  const peName = q('#pe-name');
+  const peType = q('#pe-type');
+  const pePort = q('#pe-port');
+  const peServer = q('#pe-server');
+  const peUuid = q('#pe-uuid');
+  const peUsername = q('#pe-username');
+  const pePassword = q('#pe-password');
+  const peCipher = q('#pe-cipher');
+  const peAlterId = q('#pe-alter-id');
+  const peFlow = q('#pe-flow');
+  const peObfs = q('#pe-obfs');
+  const peObfsPass = q('#pe-obfs-pass');
+  const peCongestion = q('#pe-congestion');
+  const peUdpMode = q('#pe-udp-mode');
+  const peSni = q('#pe-sni');
+  const peFp = q('#pe-fp');
+  const peAlpn = q('#pe-alpn');
+  const pePbk = q('#pe-pbk');
+  const peSid = q('#pe-sid');
+  const peNetwork = q('#pe-network');
+  const peHost = q('#pe-host');
+  const pePath = q('#pe-path');
+  const peGrpc = q('#pe-grpc-service');
+  const peXhttpMode = q('#pe-xhttp-mode');
+  const peTls = q('#pe-tls');
+  const peRealityMlkem = q('#pe-reality-mlkem');
+  const peSkipCert = q('#pe-skip-cert');
+  const peUdp = q('#pe-udp');
+  const peRawJson = q('#pe-raw-json');
+  const peRawSync = q('#pe-raw-sync');
+  const peMsg = q('#pe-msg');
+  const peSaveBtn = q('#pe-save');
+  const peSaveTestBtn = q('#pe-save-test');
+  const peCancelBtn = q('#pe-cancel');
+  const peCloseBtn = q('#pe-close');
+
+  let rawJsonDirty = false;
+  let closed = false;
+
+  const setMsg = (txt) => {
+    if (!txt) {
+      peMsg.classList.add('hidden');
+      peMsg.textContent = '';
+    } else {
+      peMsg.textContent = txt;
+      peMsg.className = 'msg error proxy-edit-msg';
+    }
+  };
+
+  const readFormData = () => {
+    const serverVal = peServer.value.trim().replace(/^\[(.+)\]$/, '$1');
+    const portVal = Number(pePort.value);
+    const nameVal = peName.value.trim() || (serverVal ? `${serverVal}:${portVal}` : '');
+    const typeVal = peType.value.trim().toLowerCase();
+    return {
+      name: nameVal,
+      type: typeVal,
+      server: serverVal,
+      port: portVal,
+      fields: {
+        uuid: peUuid.value.trim(),
+        username: peUsername.value.trim(),
+        password: pePassword.value.trim(),
+        cipher: peCipher.value.trim(),
+        alterId: peAlterId.value.trim(),
+        flow: peFlow.value.trim(),
+        obfs: peObfs.value.trim(),
+        obfsPassword: peObfsPass.value.trim(),
+        congestionController: peCongestion.value.trim(),
+        udpRelayMode: peUdpMode.value.trim(),
+        sni: peSni.value.trim(),
+        clientFingerprint: peFp.value.trim(),
+        alpn: peAlpn.value.trim(),
+        realityPublicKey: pePbk.value.trim(),
+        realityShortId: peSid.value.trim(),
+        realityMlkem768: peRealityMlkem.checked,
+        network: peNetwork.value.trim().toLowerCase() || 'tcp',
+        transportHost: peHost.value.trim(),
+        transportPath: pePath.value.trim(),
+        grpcServiceName: peGrpc.value.trim(),
+        xhttpMode: peXhttpMode.value.trim(),
+        tls: peTls.checked,
+        skipCertVerify: peSkipCert.checked,
+        udp: peUdp.checked,
+      },
+    };
+  };
+
+  const buildPreviewConfig = () => {
+    const form = readFormData();
+    const c = JSON.parse(JSON.stringify(cfg));
+    c.name = form.name;
+    c.type = form.type;
+    c.server = form.server;
+    c.port = Number.isInteger(form.port) ? form.port : cfg.port;
+    const f = form.fields;
+    const setOrDel = (k, v) => { if (v) c[k] = v; else delete c[k]; };
+    setOrDel('uuid', f.uuid);
+    setOrDel('username', f.username);
+    setOrDel('password', f.password);
+    setOrDel('cipher', f.cipher);
+    setOrDel('flow', f.flow);
+    setOrDel('obfs', f.obfs);
+    setOrDel('obfs-password', f.obfsPassword);
+    setOrDel('congestion-controller', f.congestionController);
+    setOrDel('udp-relay-mode', f.udpRelayMode);
+    setOrDel('client-fingerprint', f.clientFingerprint);
+    if (f.alterId === '') delete c.alterId;
+    else if (Number.isInteger(Number(f.alterId))) c.alterId = Number(f.alterId);
+    if (form.type === 'vless' || form.type === 'vmess') c.tls = Boolean(f.tls);
+    else if (f.tls) c.tls = true;
+    else delete c.tls;
+    c.udp = Boolean(f.udp);
+    if (f.skipCertVerify) c['skip-cert-verify'] = true;
+    else delete c['skip-cert-verify'];
+    if (form.type === 'vless' || form.type === 'vmess') {
+      delete c.sni;
+      setOrDel('servername', f.sni);
+    } else {
+      delete c.servername;
+      setOrDel('sni', f.sni);
+    }
+    const alpnArr = f.alpn.split(',').map((x) => x.trim()).filter(Boolean);
+    if (alpnArr.length) c.alpn = alpnArr;
+    else delete c.alpn;
+    if (f.realityPublicKey) {
+      c['reality-opts'] = { ...(c['reality-opts'] || {}), 'public-key': f.realityPublicKey, 'support-x25519mlkem768': Boolean(f.realityMlkem768) };
+      if (f.realityShortId) c['reality-opts']['short-id'] = f.realityShortId;
+      else delete c['reality-opts']['short-id'];
+    } else {
+      delete c['reality-opts'];
+    }
+    const net = f.network === 'httpupgrade' ? 'ws' : (f.network === 'splithttp' ? 'xhttp' : f.network);
+    c.network = net;
+    if (net !== 'ws') delete c['ws-opts'];
+    if (net !== 'grpc') delete c['grpc-opts'];
+    if (net !== 'h2') delete c['h2-opts'];
+    if (net !== 'http') delete c['http-opts'];
+    if (net !== 'xhttp') delete c['xhttp-opts'];
+    if (net === 'ws') {
+      const ws = { ...(c['ws-opts'] || {}), path: f.transportPath || '/' };
+      if (f.transportHost) ws.headers = { ...(ws.headers || {}), Host: f.transportHost };
+      else if (ws.headers) {
+        delete ws.headers.Host;
+        if (!Object.keys(ws.headers).length) delete ws.headers;
+      }
+      c['ws-opts'] = ws;
+    } else if (net === 'grpc') {
+      if (f.grpcServiceName) c['grpc-opts'] = { ...(c['grpc-opts'] || {}), 'grpc-service-name': f.grpcServiceName };
+      else delete c['grpc-opts'];
+    } else if (net === 'h2') {
+      const h2 = { ...(c['h2-opts'] || {}) };
+      setOrDel('path', f.transportPath);
+      const hosts = f.transportHost.split(',').map((s) => s.trim()).filter(Boolean);
+      if (hosts.length) h2.host = hosts; else delete h2.host;
+      if (Object.keys(h2).length) c['h2-opts'] = h2; else delete c['h2-opts'];
+    } else if (net === 'http') {
+      const ho = { ...(c['http-opts'] || {}) };
+      const paths = f.transportPath.split(',').map((s) => s.trim()).filter(Boolean);
+      if (paths.length) ho.path = paths; else delete ho.path;
+      const hosts = f.transportHost.split(',').map((s) => s.trim()).filter(Boolean);
+      if (hosts.length) ho.headers = { ...(ho.headers || {}), Host: hosts };
+      else if (ho.headers) {
+        delete ho.headers.Host;
+        if (!Object.keys(ho.headers).length) delete ho.headers;
+      }
+      if (Object.keys(ho).length) c['http-opts'] = ho; else delete c['http-opts'];
+    } else if (net === 'xhttp') {
+      const xo = { ...(c['xhttp-opts'] || {}), path: f.transportPath || '/' };
+      if (f.transportHost) xo.host = f.transportHost;
+      else delete xo.host;
+      if (f.xhttpMode) xo.mode = f.xhttpMode;
+      else delete xo.mode;
+      c['xhttp-opts'] = xo;
+    }
+    return c;
+  };
+
+  const syncRawPreview = () => {
+    if (rawJsonDirty) return;
+    peRawJson.value = JSON.stringify(buildPreviewConfig(), null, 2);
+  };
+
+  const syncFieldVisibility = () => {
+    const t = peType.value.toLowerCase();
+    const net = peNetwork.value.toLowerCase();
+    const hasTransport = ['vless', 'vmess', 'trojan'].includes(t);
+    for (const elNode of overlay.querySelectorAll('[data-pe-types]')) {
+      const allowedTypes = elNode.dataset.peTypes.split(',');
+      let show = allowedTypes.includes(t);
+      if (show && elNode.dataset.peNets) {
+        const allowedNets = elNode.dataset.peNets.split(',');
+        show = hasTransport && allowedNets.includes(net);
+      }
+      elNode.classList.toggle('hidden', !show);
+    }
+  };
+
+  const closeModal = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    if (REDUCED_MOTION) {
+      overlay.remove();
+    } else {
+      overlay.classList.add('is-closing');
+      setTimeout(() => overlay.remove(), 170);
+    }
+  };
+
+  const submitEdit = async (testAfterSave) => {
+    setMsg('');
+    let payload;
+    if (rawJsonDirty) {
+      let parsedRaw;
+      try {
+        parsedRaw = JSON.parse(peRawJson.value);
+      } catch (e) {
+        setMsg(`JSON 格式错误：${e?.message || e}`);
+        return;
+      }
+      if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+        setMsg('原始配置必须是 JSON 对象');
+        return;
+      }
+      const rawServer = String(parsedRaw.server || '').trim().replace(/^\[(.+)\]$/, '$1');
+      const rawPort = Number(parsedRaw.port);
+      if (!rawServer || /\s/.test(rawServer)) {
+        setMsg('原始配置中的服务器地址不能为空或包含空格');
+        return;
+      }
+      if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+        setMsg('原始配置中的端口必须是 1-65535 之间的整数');
+        return;
+      }
+      payload = { id: node.id, rawConfig: parsedRaw, testAfterSave };
+    } else {
+      const form = readFormData();
+      if (!form.server || /\s/.test(form.server)) {
+        setMsg('服务器地址不能为空或包含空格');
+        peServer.focus();
+        return;
+      }
+      if (!Number.isInteger(form.port) || form.port < 1 || form.port > 65535) {
+        setMsg('端口必须是 1-65535 之间的整数');
+        pePort.focus();
+        return;
+      }
+      if (form.type === 'vmess' && form.fields.alterId !== '') {
+        const aid = Number(form.fields.alterId);
+        if (!Number.isInteger(aid) || aid < 0 || aid > 65535) {
+          setMsg('AlterID 必须是 0-65535 之间的整数');
+          peAlterId.focus();
+          return;
+        }
+      }
+      payload = {
+        id: node.id,
+        name: form.name,
+        type: form.type,
+        server: form.server,
+        port: form.port,
+        fields: form.fields,
+        testAfterSave,
+      };
+    }
+
+    peSaveBtn.disabled = true;
+    peSaveTestBtn.disabled = true;
+    peCancelBtn.disabled = true;
+    if (testAfterSave) peSaveTestBtn.textContent = '测速中…';
+    else peSaveBtn.textContent = '保存中…';
+
+    try {
+      const r = await api('/api/proxies/update', payload);
+      if (r.ok) {
+        if (r.state) {
+          reqGen++;
+          render(r.state);
+        }
+        closeModal();
+        if (testAfterSave) {
+          if (r.testResult?.ok) {
+            toast(`已保存节点 · ${r.testResult.latencyMs}ms${r.testResult.exitIp ? ` · 出口 ${r.testResult.exitIp}` : ''}`, 'ok');
+          } else {
+            toast(`节点已保存（测速未通：${r.testResult?.error || '连接失败'}）`, 'info');
+          }
+        } else if (r.coreSyncError) {
+          toast(`节点已保存（核心未重载：${r.coreSyncError}）`, 'info');
+        } else {
+          toast(`已保存节点 ${r.node?.name || ''}`, 'ok');
+        }
+      } else {
+        setMsg(r.error || '保存失败');
+      }
+    } catch (err) {
+      setMsg(err?.message || '保存失败');
+    } finally {
+      if (!closed) {
+        peSaveBtn.disabled = false;
+        peSaveTestBtn.disabled = false;
+        peCancelBtn.disabled = false;
+        peSaveBtn.textContent = '保存';
+        peSaveTestBtn.textContent = '保存并测速';
+      }
+    }
+  };
+
+  function onKey(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    } else if (e.key === 'Enter' && e.target?.tagName !== 'TEXTAREA' && e.target?.tagName !== 'BUTTON' && e.target?.tagName !== 'SUMMARY') {
+      e.preventDefault();
+      submitEdit(false);
+    }
+  }
+
+  overlay.addEventListener('input', (e) => {
+    if (e.target === peRawJson) {
+      rawJsonDirty = true;
+      return;
+    }
+    syncRawPreview();
+  });
+  overlay.addEventListener('change', (e) => {
+    if (e.target === peType || e.target === peNetwork) {
+      syncFieldVisibility();
+    }
+    if (e.target !== peRawJson) syncRawPreview();
+  });
+
+  peRawSync.addEventListener('click', () => {
+    rawJsonDirty = false;
+    syncRawPreview();
+    setMsg('');
+  });
+  peCloseBtn.addEventListener('click', closeModal);
+  peCancelBtn.addEventListener('click', closeModal);
+  peSaveBtn.addEventListener('click', () => submitEdit(false));
+  peSaveTestBtn.addEventListener('click', () => submitEdit(true));
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) closeModal();
+  });
+
+  syncFieldVisibility();
+  syncRawPreview();
+  document.addEventListener('keydown', onKey, true);
+  document.body.appendChild(overlay);
+  peServer.focus();
+}
 
 dom.accounts.addEventListener('click', (ev) => {
   const trigger = ev.target.closest('button.acct-proxy-select[data-acct-proxy]');
@@ -2113,6 +2738,68 @@ dom.saveAdvSettings.addEventListener('click', async () => {
   }
 });
 
+dom.autoPatchToggle?.addEventListener('change', async () => {
+  const autoPatchOnUpdate = Boolean(dom.autoPatchToggle.checked);
+  const r = await api('/api/settings', { autoPatchOnUpdate });
+  if (r.ok) {
+    if (r.state) render(r.state);
+    toast(autoPatchOnUpdate ? '已开启更新后自动重打补丁' : '已暂停自动重打补丁', 'ok');
+  } else {
+    dom.autoPatchToggle.checked = !autoPatchOnUpdate;
+    toast(r.error || '设置失败', 'error');
+  }
+});
+
+async function triggerAutopatchAction(mode = 'apply') {
+  if (mode === 'enable-update') {
+    const r = await api('/api/autopatch/enable-update', {});
+    if (r.state) render(r.state);
+    toast(r.ok ? '已恢复 Antigravity 自动更新源' : (r.error || '恢复失败'), r.ok ? 'ok' : 'error');
+    return;
+  }
+  const r = await api('/api/autopatch/apply', { relaunch: true });
+  if (!r.ok) {
+    toast(r.error || '补丁应用失败', 'error');
+    return;
+  }
+  if (r.relaunching) {
+    toast('已预构建补丁，正在应用并重启 Antigravity…', 'ok');
+  } else {
+    if (r.state) render(r.state);
+    toast('客户端补丁与自动更新检查完成', 'ok');
+  }
+}
+
+dom.autopatchApplyBtn?.addEventListener('click', async () => {
+  const mode = dom.autopatchApplyBtn.dataset.mode || 'apply';
+  dom.autopatchApplyBtn.disabled = true;
+  try {
+    await triggerAutopatchAction(mode);
+  } finally {
+    dom.autopatchApplyBtn.disabled = false;
+  }
+});
+
+dom.autopatchCheckBtn?.addEventListener('click', async () => {
+  dom.autopatchCheckBtn.disabled = true;
+  try {
+    const r = await api('/api/autopatch/status', { force: true });
+    if (r.state) render(r.state);
+    const ps = r.patchStatus;
+    if (!ps?.installed) {
+      toast('未检测到本机 Antigravity 客户端', 'info');
+    } else if (ps.needsRepatch) {
+      await triggerAutopatchAction('apply');
+    } else if (!ps.appUpdateEnabled) {
+      await triggerAutopatchAction('enable-update');
+    } else {
+      toast(`v${ps.version || ''} 补丁完整且自动更新已开启`, 'ok');
+    }
+  } finally {
+    dom.autopatchCheckBtn.disabled = false;
+  }
+});
+
 // Filter / sort / search
 dom.filterBar.addEventListener('click', (ev) => {
   const chip = ev.target.closest('button[data-filter]');
@@ -2128,7 +2815,14 @@ dom.filterBar.addEventListener('click', (ev) => {
 });
 
 if (window.ResizeObserver && dom.filterBar) {
-  new ResizeObserver(() => moveFilterIndicator()).observe(dom.filterBar);
+  let filterIndRaf = 0;
+  new ResizeObserver(() => {
+    if (filterIndRaf) return;
+    filterIndRaf = requestAnimationFrame(() => {
+      filterIndRaf = 0;
+      moveFilterIndicator();
+    });
+  }).observe(dom.filterBar);
 }
 
 dom.tokenRangeBar?.addEventListener('click', (ev) => {
@@ -2358,6 +3052,7 @@ dom.accounts.addEventListener('click', async (ev) => {
   }
 
   if (act === 'delete') {
+    if (exitingDeleteIds.has(id)) return;
     const acct = (lastState?.accounts || []).find((x) => x.id === id);
     const ok = await confirmInline({
       title: '删除账号',
@@ -2367,19 +3062,30 @@ dom.accounts.addEventListener('click', async (ev) => {
     });
     if (!ok) return;
 
+    exitingDeleteIds.add(id);
     const cardEl = dom.accounts.querySelector(`.acct[data-id="${CSS.escape(id)}"]`);
     if (cardEl) cardEl.classList.add('is-exiting');
 
     const snapshot = lastState ? JSON.parse(JSON.stringify(lastState)) : null;
-    if (lastState) {
-      lastState.accounts = lastState.accounts.filter((a) => a.id !== id);
-    }
 
-    setTimeout(async () => {
-      const r = await api('/api/account', { id, action: 'delete' });
+    try {
+      const [r] = await Promise.all([
+        api('/api/account', { id, action: 'delete' }),
+        new Promise((resolve) => setTimeout(resolve, 150)),
+      ]);
+      exitingDeleteIds.delete(id);
       if (r.ok) {
+        expandedIds.delete(id);
         reqGen++;
-        if (r.state) render(r.state);
+        if (r.state) {
+          render(r.state);
+        } else {
+          const stale = dom.accounts.querySelector(`.acct[data-id="${CSS.escape(id)}"]`);
+          if (stale) {
+            window.ReactBits?.unmountPixelCards?.(stale);
+            stale.remove();
+          }
+        }
         toast(`已移除 ${acct?.email || '账号'}`, 'ok', 6000, r.undoToken ? {
           label: '撤销',
           onClick: async () => {
@@ -2394,10 +3100,16 @@ dom.accounts.addEventListener('click', async (ev) => {
           },
         } : null);
       } else {
+        cardEl?.classList.remove('is-exiting');
         if (snapshot) render(snapshot);
         toast(r.error || '删除失败', 'error');
       }
-    }, 150);
+    } catch (err) {
+      exitingDeleteIds.delete(id);
+      cardEl?.classList.remove('is-exiting');
+      if (snapshot) render(snapshot);
+      toast(err?.message || '删除失败', 'error');
+    }
   }
 });
 

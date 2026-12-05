@@ -78,6 +78,16 @@ if (-not (Test-Path $NodeExe)) {
     if ($cmd) { $NodeExe = $cmd.Source }
 }
 
+$AutoPatchJs = Join-Path $PluginDir 'scripts\auto-patch.mjs'
+if ((Test-Path $AutoPatchJs) -and $NodeExe -and (Test-Path $NodeExe)) {
+    try {
+        & $NodeExe $AutoPatchJs --apply | Out-Null
+        Write-Step "autopatch check OK"
+    } catch {
+        Write-Step "autopatch check skipped: $($_.Exception.Message)"
+    }
+}
+
 if (-not $NoRelay) {
     if (-not (Test-Path $DataDir)) {
         New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
@@ -186,6 +196,7 @@ if ($relayUrl) {
 
 # Start-Process inherits this process's environment, which is where the
 # CLOUD_CODE_URL and proxy values have to be for the language server to pick up.
+Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 if ($launchArgs.Count -gt 0) {
     $proc = Start-Process -FilePath $ExePath -ArgumentList $launchArgs -PassThru
 } else {

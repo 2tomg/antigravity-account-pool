@@ -10,20 +10,25 @@
 
 import {
   existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync, chmodSync, readdirSync, rmSync,
-  statSync, truncateSync,
+  statSync, truncateSync, openSync, readSync, closeSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import net from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { gunzipSync } from 'node:zlib';
 
 import { resolveDataDir } from './dpapi.mjs';
 import { requestViaProxy, fetchTextViaProxy } from './proxy-http.mjs';
+import { normalizeProxyType } from './proxy-parser.mjs';
 
 const SYNC_LOCKS = new Map();
 const MIHOMO_ALIVE_CACHE = new Map(); // dataDir -> { checkedAt, ctrlPort, alive }
 const MIHOMO_ALIVE_TTL_MS = 10000;
+const DELAY_TEST_URL = 'http://www.gstatic.com/generate_204';
+let OUTBOUND_IFACE_CACHE = null; // { checkedAt, value }
+const OUTBOUND_IFACE_TTL_MS = 5000;
 
 export function invalidateMihomoAliveCache(dataDir = resolveDataDir()) {
   MIHOMO_ALIVE_CACHE.delete(dataDir);
@@ -308,6 +313,279 @@ export function upsertImportedProxies(store, nodes, { subscription = null, repla
   return { added, updated, removed, total: nodes.length, subscriptionId: subId };
 }
 
+function cloneCleanConfig(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map((item) => cloneCleanConfig(item));
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = cloneCleanConfig(v);
+  }
+  return out;
+}
+
+function stableJson(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((x) => stableJson(x)).join(',')}]`;
+  const keys = Object.keys(val).filter((k) => val[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(val[k])}`).join(',')}}`;
+}
+
+function setOptStr(obj, key, val) {
+  const s = String(val ?? '').trim();
+  if (s) obj[key] = s;
+  else delete obj[key];
+}
+
+/**
+ * Edit an existing proxy node in place while preserving its node ID so all
+ * global, client, and per-account bindings stay intact.
+ */
+export function updateProxyNode(store, proxyId, patch = {}) {
+  if (!store || !Array.isArray(store.proxies)) {
+    return { ok: false, error: '代理存储未初始化' };
+  }
+  const idx = store.proxies.findIndex((p) => p && p.id === proxyId);
+  if (idx < 0) {
+    return { ok: false, error: '代理节点不存在' };
+  }
+
+  const prev = store.proxies[idx];
+  const hasRaw = patch.rawConfig !== undefined;
+  let cfg;
+  if (hasRaw) {
+    if (!patch.rawConfig || typeof patch.rawConfig !== 'object' || Array.isArray(patch.rawConfig)) {
+      return { ok: false, error: '原始配置必须是 JSON 对象' };
+    }
+    cfg = cloneCleanConfig(patch.rawConfig);
+  } else {
+    cfg = cloneCleanConfig(prev.config && typeof prev.config === 'object' ? prev.config : {});
+  }
+
+  const rawType = patch.type !== undefined ? patch.type : (cfg.type ?? prev.type);
+  const type = normalizeProxyType(rawType);
+  if (!type || type === 'direct' || type === 'reject' || type === 'dns') {
+    return { ok: false, error: '不支持的代理协议类型' };
+  }
+
+  const rawServer = patch.server !== undefined ? patch.server : (cfg.server ?? prev.server ?? '');
+  const server = String(rawServer).trim().replace(/^\[(.+)\]$/, '$1');
+  if (!server || /\s/.test(server)) {
+    return { ok: false, error: '服务器地址不能为空或包含空格' };
+  }
+
+  const rawPort = patch.port !== undefined ? patch.port : (cfg.port ?? prev.port);
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, error: '端口必须是 1-65535 之间的整数' };
+  }
+
+  const rawName = patch.name !== undefined ? patch.name : (cfg.name ?? prev.name ?? '');
+  const name = String(rawName).trim() || `${server}:${port}`;
+
+  if (!hasRaw && patch.fields && typeof patch.fields === 'object' && !Array.isArray(patch.fields)) {
+    const f = patch.fields;
+    if ('uuid' in f) setOptStr(cfg, 'uuid', f.uuid);
+    if ('password' in f) setOptStr(cfg, 'password', f.password);
+    if ('username' in f) setOptStr(cfg, 'username', f.username);
+    if ('cipher' in f) setOptStr(cfg, 'cipher', f.cipher);
+    if ('flow' in f) setOptStr(cfg, 'flow', f.flow);
+    if ('obfs' in f) setOptStr(cfg, 'obfs', f.obfs);
+    if ('obfsPassword' in f) setOptStr(cfg, 'obfs-password', f.obfsPassword);
+    if ('congestionController' in f) setOptStr(cfg, 'congestion-controller', f.congestionController);
+    if ('udpRelayMode' in f) setOptStr(cfg, 'udp-relay-mode', f.udpRelayMode);
+
+    if ('alterId' in f) {
+      if (f.alterId === '' || f.alterId === null || f.alterId === undefined) {
+        delete cfg.alterId;
+      } else {
+        const aid = Number(f.alterId);
+        if (!Number.isInteger(aid) || aid < 0 || aid > 65535) {
+          return { ok: false, error: 'alterId 必须是 0-65535 之间的整数' };
+        }
+        cfg.alterId = aid;
+      }
+    }
+
+    if ('tls' in f) {
+      if (type === 'vless' || type === 'vmess') cfg.tls = Boolean(f.tls);
+      else if (f.tls) cfg.tls = true;
+      else delete cfg.tls;
+    }
+    if ('udp' in f) cfg.udp = Boolean(f.udp);
+    if ('skipCertVerify' in f) {
+      if (f.skipCertVerify) cfg['skip-cert-verify'] = true;
+      else delete cfg['skip-cert-verify'];
+    }
+    if ('clientFingerprint' in f) setOptStr(cfg, 'client-fingerprint', f.clientFingerprint);
+
+    if ('sni' in f) {
+      const sniVal = String(f.sni ?? '').trim();
+      if (type === 'vless' || type === 'vmess') {
+        delete cfg.sni;
+        if (sniVal) cfg.servername = sniVal;
+        else delete cfg.servername;
+      } else {
+        delete cfg.servername;
+        if (sniVal) cfg.sni = sniVal;
+        else delete cfg.sni;
+      }
+    }
+
+    if ('alpn' in f) {
+      const alpnArr = Array.isArray(f.alpn)
+        ? f.alpn.map((x) => String(x || '').trim()).filter(Boolean)
+        : String(f.alpn ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+      if (alpnArr.length) cfg.alpn = alpnArr;
+      else delete cfg.alpn;
+    }
+
+    if ('realityPublicKey' in f || 'realityShortId' in f || 'realityMlkem768' in f) {
+      const prevRo = cfg['reality-opts'] && typeof cfg['reality-opts'] === 'object' ? { ...cfg['reality-opts'] } : {};
+      const pbk = 'realityPublicKey' in f ? String(f.realityPublicKey ?? '').trim() : String(prevRo['public-key'] ?? '').trim();
+      const sid = 'realityShortId' in f ? String(f.realityShortId ?? '').trim() : String(prevRo['short-id'] ?? '').trim();
+      if (pbk) {
+        const nextRo = { ...prevRo, 'public-key': pbk };
+        if (sid) nextRo['short-id'] = sid;
+        else delete nextRo['short-id'];
+        if ('realityMlkem768' in f) nextRo['support-x25519mlkem768'] = Boolean(f.realityMlkem768);
+        cfg['reality-opts'] = nextRo;
+      } else {
+        delete cfg['reality-opts'];
+      }
+    }
+
+    if ('network' in f) {
+      const netRaw = String(f.network ?? 'tcp').trim().toLowerCase() || 'tcp';
+      const netType = netRaw === 'httpupgrade' ? 'ws' : (netRaw === 'splithttp' ? 'xhttp' : netRaw);
+      cfg.network = netType;
+      if (netType !== 'ws') delete cfg['ws-opts'];
+      if (netType !== 'grpc') delete cfg['grpc-opts'];
+      if (netType !== 'h2') delete cfg['h2-opts'];
+      if (netType !== 'http') delete cfg['http-opts'];
+      if (netType !== 'xhttp') delete cfg['xhttp-opts'];
+
+      const hasPath = 'transportPath' in f;
+      const hasHost = 'transportHost' in f;
+      const hasSvc = 'grpcServiceName' in f;
+      const hasXhttpMode = 'xhttpMode' in f;
+      const tPath = hasPath ? String(f.transportPath ?? '').trim() : undefined;
+      const tHost = hasHost ? String(f.transportHost ?? '').trim() : undefined;
+      const gSvc = hasSvc ? String(f.grpcServiceName ?? '').trim() : undefined;
+      const xMode = hasXhttpMode ? String(f.xhttpMode ?? '').trim() : undefined;
+
+      if (netType === 'ws') {
+        const ws = cfg['ws-opts'] && typeof cfg['ws-opts'] === 'object' ? { ...cfg['ws-opts'] } : {};
+        if (hasPath) ws.path = tPath || '/';
+        else if (!ws.path) ws.path = '/';
+        if (hasHost) {
+          const headers = ws.headers && typeof ws.headers === 'object' ? { ...ws.headers } : {};
+          if (tHost) {
+            headers.Host = tHost;
+            ws.headers = headers;
+          } else {
+            delete headers.Host;
+            if (Object.keys(headers).length) ws.headers = headers;
+            else delete ws.headers;
+          }
+        }
+        cfg['ws-opts'] = ws;
+      } else if (netType === 'grpc') {
+        const gr = cfg['grpc-opts'] && typeof cfg['grpc-opts'] === 'object' ? { ...cfg['grpc-opts'] } : {};
+        const svcVal = hasSvc ? gSvc : String(gr['grpc-service-name'] ?? '').trim();
+        if (svcVal) {
+          gr['grpc-service-name'] = svcVal;
+          cfg['grpc-opts'] = gr;
+        } else {
+          delete gr['grpc-service-name'];
+          if (Object.keys(gr).length) cfg['grpc-opts'] = gr;
+          else delete cfg['grpc-opts'];
+        }
+      } else if (netType === 'h2') {
+        const h2 = cfg['h2-opts'] && typeof cfg['h2-opts'] === 'object' ? { ...cfg['h2-opts'] } : {};
+        if (hasPath) {
+          if (tPath) h2.path = tPath;
+          else delete h2.path;
+        }
+        if (hasHost) {
+          const hosts = tHost.split(',').map((s) => s.trim()).filter(Boolean);
+          if (hosts.length) h2.host = hosts;
+          else delete h2.host;
+        }
+        if (Object.keys(h2).length) cfg['h2-opts'] = h2;
+        else delete cfg['h2-opts'];
+      } else if (netType === 'http') {
+        const ho = cfg['http-opts'] && typeof cfg['http-opts'] === 'object' ? { ...cfg['http-opts'] } : {};
+        if (hasPath) {
+          const paths = tPath.split(',').map((s) => s.trim()).filter(Boolean);
+          if (paths.length) ho.path = paths;
+          else delete ho.path;
+        }
+        if (hasHost) {
+          const headers = ho.headers && typeof ho.headers === 'object' ? { ...ho.headers } : {};
+          const hosts = tHost.split(',').map((s) => s.trim()).filter(Boolean);
+          if (hosts.length) {
+            headers.Host = hosts;
+            ho.headers = headers;
+          } else {
+            delete headers.Host;
+            if (Object.keys(headers).length) ho.headers = headers;
+            else delete ho.headers;
+          }
+        }
+        if (Object.keys(ho).length) cfg['http-opts'] = ho;
+        else delete cfg['http-opts'];
+      } else if (netType === 'xhttp') {
+        const xo = cfg['xhttp-opts'] && typeof cfg['xhttp-opts'] === 'object' ? { ...cfg['xhttp-opts'] } : {};
+        if (hasPath) xo.path = tPath || '/';
+        else if (!xo.path) xo.path = '/';
+        if (hasHost) {
+          if (tHost) xo.host = tHost;
+          else delete xo.host;
+        }
+        if (hasXhttpMode) {
+          if (xMode) xo.mode = xMode;
+          else delete xo.mode;
+        }
+        cfg['xhttp-opts'] = xo;
+      }
+    }
+  }
+
+  cfg.name = name;
+  cfg.type = type;
+  cfg.server = server;
+  cfg.port = port;
+  for (const sk of ['uuid', 'password', 'username', 'cipher', 'sni', 'servername', 'flow', 'client-fingerprint', 'network', 'obfs', 'obfs-password']) {
+    if (cfg[sk] !== undefined && cfg[sk] !== null) cfg[sk] = String(cfg[sk]);
+  }
+
+  const prevConnSig = stableJson({ ...cloneCleanConfig(prev.config || {}), name: '' });
+  const nextConnSig = stableJson({ ...cloneCleanConfig(cfg), name: '' });
+  const connChanged = prev.type !== type || prev.server !== server || prev.port !== port || prevConnSig !== nextConnSig;
+
+  const now = new Date().toISOString();
+  const nextNode = {
+    ...prev,
+    name,
+    type,
+    server,
+    port,
+    config: cfg,
+    updatedAt: now,
+    ...(connChanged ? {
+      latencyMs: null,
+      exitIp: null,
+      lastTestedAt: null,
+      lastError: null,
+    } : {}),
+  };
+
+  store.proxies[idx] = nextNode;
+  pruneProxyStore(store);
+  return { ok: true, node: nextNode, connChanged };
+}
+
 // --------------------------------------------------------- core discovery & download
 
 export function findCoreBinary(store = null, dataDir = resolveDataDir()) {
@@ -563,18 +841,109 @@ export function collectRequiredListenerIds(store, extraIds = []) {
   return [...wanted].sort();
 }
 
-export function buildMihomoConfigYaml(store, { ctrlPort, secret, listeners }) {
+const VIRTUAL_IFACE_RE = /(?:^|[\s_(-])(flclash|clash|mihomo|verge|sing-?box|wintun|utun|tun\d*|tap|nekoray|v2ray|xray|hiddify|meta|shadowsocks|surge|loon|radmin|wireguard|wg\d*|tailscale|zerotier|openvpn|vpn|nordlynx|warp|cloudflare|vethernet|wsl|hyper-v|vmware|vmnet|virtualbox|vbox|docker|loopback|teredo|hamachi)(?:$|[\s_)-])/i;
+const SKIP_IP_PREFIX_RE = /^(?:198\.1[89]\.|169\.254\.|127\.)/;
+
+function isLoopbackProxyHost(server) {
+  const s = String(server || '').trim().toLowerCase().replace(/^\[(.+)\]$/, '$1');
+  return s === 'localhost' || s === '::1' || s.startsWith('127.');
+}
+
+/**
+ * Detect the active physical Windows network interface (e.g. "WLAN" / "Ethernet")
+ * so Mihomo outbound dials bypass external TUN/VPN virtual adapters and Fake-IP routes.
+ */
+export function detectPhysicalOutboundInterface({ forceRefresh = false } = {}) {
+  if (process.platform !== 'win32') return null;
+  if (!forceRefresh && OUTBOUND_IFACE_CACHE && Date.now() - OUTBOUND_IFACE_CACHE.checkedAt < OUTBOUND_IFACE_TTL_MS) {
+    return OUTBOUND_IFACE_CACHE.value;
+  }
+
+  let value = null;
+  try {
+    const ipToIface = new Map();
+    const ifaces = networkInterfaces();
+    for (const [name, list] of Object.entries(ifaces)) {
+      if (!Array.isArray(list)) continue;
+      for (const info of list) {
+        if (!info || info.internal) continue;
+        const isV4 = info.family === 'IPv4' || info.family === 4;
+        if (!isV4 || !info.address) continue;
+        if (!ipToIface.has(info.address)) {
+          ipToIface.set(info.address, { name, mac: info.mac || '' });
+        }
+      }
+    }
+
+    const out = execFileSync('route', ['print', '-4', '0.0.0.0'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+
+    const candidates = [];
+    for (const line of String(out || '').split(/\r?\n/)) {
+      if (/Persistent\s+Routes|永久路由/i.test(line)) break;
+      const m = line.match(/^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\S+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s*$/);
+      if (!m) continue;
+      const gateway = m[1];
+      const ifaceIp = m[2];
+      const metric = Number(m[3]);
+      if (!/^\d+\.\d+\.\d+\.\d+$/.test(gateway)) continue;
+      if (SKIP_IP_PREFIX_RE.test(ifaceIp) || SKIP_IP_PREFIX_RE.test(gateway)) continue;
+      const iface = ipToIface.get(ifaceIp);
+      if (!iface || VIRTUAL_IFACE_RE.test(iface.name)) continue;
+      candidates.push({
+        interfaceName: iface.name,
+        ip: ifaceIp,
+        gateway,
+        metric,
+        hasMac: Boolean(iface.mac && iface.mac !== '00:00:00:00:00:00'),
+      });
+    }
+
+    candidates.sort((a, b) => {
+      if (a.hasMac !== b.hasMac) return a.hasMac ? -1 : 1;
+      return a.metric - b.metric;
+    });
+    value = candidates[0] || null;
+  } catch {
+    value = null;
+  }
+
+  OUTBOUND_IFACE_CACHE = { checkedAt: Date.now(), value };
+  return value;
+}
+
+export function buildMihomoConfigYaml(store, { ctrlPort, secret, listeners, outboundInterface = undefined }) {
+  const resolvedIface = outboundInterface === undefined
+    ? (detectPhysicalOutboundInterface()?.interfaceName || null)
+    : (outboundInterface || null);
+  const hasLoopbackProxy = (store.proxies || []).some((p) => isLoopbackProxyHost(p.server));
+
   const lines = [
     'mixed-port: 0',
     'allow-lan: false',
     'mode: rule',
+    'unified-delay: true',
     'log-level: warning',
     'ipv6: false',
     'geodata-mode: false',
+    ...(resolvedIface && !hasLoopbackProxy ? [`interface-name: ${JSON.stringify(resolvedIface)}`] : []),
     `external-controller: 127.0.0.1:${ctrlPort}`,
     `secret: ${JSON.stringify(String(secret || ''))}`,
     'dns:',
-    '  enable: false',
+    '  enable: true',
+    '  ipv6: false',
+    '  enhanced-mode: normal',
+    '  default-nameserver:',
+    '    - 223.5.5.5',
+    '    - 119.29.29.29',
+    '  nameserver:',
+    '    - https://223.5.5.5/dns-query',
+    '    - https://1.12.12.12/dns-query',
+    '    - https://1.1.1.1/dns-query',
     '',
     'proxies:',
   ];
@@ -583,6 +952,19 @@ export function buildMihomoConfigYaml(store, { ctrlPort, secret, listeners }) {
   for (const p of store.proxies || []) {
     byId.set(p.id, p);
     const out = { ...(p.config || {}), name: `p_${p.id}` };
+    if (out['reality-opts'] && typeof out['reality-opts'] === 'object' && out['reality-opts']['public-key']) {
+      const ro = { ...out['reality-opts'] };
+      if (ro['support-x25519mlkem768'] === undefined) {
+        ro['support-x25519mlkem768'] = true;
+      }
+      out['reality-opts'] = ro;
+      if (!out['client-fingerprint']) {
+        out['client-fingerprint'] = 'chrome';
+      }
+    }
+    if (resolvedIface && hasLoopbackProxy && !isLoopbackProxyHost(p.server) && !out['interface-name']) {
+      out['interface-name'] = resolvedIface;
+    }
     lines.push(`  - ${JSON.stringify(out)}`);
   }
 
@@ -686,12 +1068,20 @@ export async function syncProxyCore(store, {
     }
 
     const requiredIds = collectRequiredListenerIds(store, extraListenerIds);
+    const ifaceInfo = detectPhysicalOutboundInterface({ forceRefresh: true });
+    const outboundInterface = ifaceInfo?.interfaceName || null;
     const rt = readProxyRuntime(dataDir);
+    const ifaceChanged = (rt?.outboundInterface ?? null) !== outboundInterface;
     const alive = rt?.ctrlPort ? await pingMihomo(rt.ctrlPort, rt.secret) : { alive: false, version: null };
 
-    if (alive.alive && !forceRestart) {
+    if (alive.alive && !forceRestart && !ifaceChanged) {
       const listeners = await allocateListeners(requiredIds, rt.listeners || {}, new Set([rt.ctrlPort]));
-      const yaml = buildMihomoConfigYaml(store, { ctrlPort: rt.ctrlPort, secret: rt.secret, listeners });
+      const yaml = buildMihomoConfigYaml(store, {
+        ctrlPort: rt.ctrlPort,
+        secret: rt.secret,
+        listeners,
+        outboundInterface,
+      });
       const configHash = hashString(yaml);
 
       if (rt.configHash === configHash) {
@@ -735,6 +1125,7 @@ export async function syncProxyCore(store, {
               coreVersion: rt.coreVersion || alive.version || readCoreVersion(core.path),
               listeners,
               configHash,
+              outboundInterface,
               updatedAt: new Date().toISOString(),
             }, dataDir);
             MIHOMO_ALIVE_CACHE.set(dataDir, { checkedAt: Date.now(), ctrlPort: rt.ctrlPort, alive: true });
@@ -755,6 +1146,8 @@ export async function syncProxyCore(store, {
       } catch (e) {
         log(`mihomo hot-reload failed (${e?.message || e}); restarting`);
       }
+    } else if (alive.alive && !forceRestart && ifaceChanged) {
+      log(`outbound interface changed (${rt?.outboundInterface || 'none'} -> ${outboundInterface || 'auto'}); restarting mihomo`);
     }
 
     // Fresh spawn / restart
@@ -767,7 +1160,7 @@ export async function syncProxyCore(store, {
     const ctrlPort = await pickFreePort(24090, usedPorts);
     const secret = randomBytes(12).toString('hex');
     const listeners = await allocateListeners(requiredIds, {}, usedPorts);
-    const yaml = buildMihomoConfigYaml(store, { ctrlPort, secret, listeners });
+    const yaml = buildMihomoConfigYaml(store, { ctrlPort, secret, listeners, outboundInterface });
     const configHash = hashString(yaml);
     const proxyWorkDir = join(dataDir, 'proxy');
     const cfgFile = join(proxyWorkDir, 'config.yaml');
@@ -832,11 +1225,12 @@ export async function syncProxyCore(store, {
       coreVersion,
       listeners,
       configHash,
+      outboundInterface,
       startedAt: new Date().toISOString(),
     }, dataDir);
     MIHOMO_ALIVE_CACHE.set(dataDir, { checkedAt: Date.now(), ctrlPort, alive: true });
 
-    log(`started mihomo ${coreVersion || ''} (pid ${child.pid}, ctrl :${ctrlPort}, ${Object.keys(listeners).length} listeners)`);
+    log(`started mihomo ${coreVersion || ''} (pid ${child.pid}, ctrl :${ctrlPort}, ${Object.keys(listeners).length} listeners, iface=${outboundInterface || 'auto'})`);
     return {
       ok: true,
       coreInstalled: true,
@@ -941,6 +1335,83 @@ export async function resolveAppProxyUrl(store, opts = {}) {
   return resolveProxyUrlForResolvedNode(store, resolved.node, opts);
 }
 
+async function probeMihomoNodeError(proxyId, listenerPort, dataDir = resolveDataDir(), timeoutMs = 2500) {
+  if (!listenerPort) return null;
+  const logFile = join(dataDir, 'logs', 'mihomo.log');
+  let startOffset = 0;
+  try {
+    const st = statSync(logFile, { throwIfNoEntry: false });
+    if (st) startOffset = st.size;
+  } catch { /* ignore */ }
+
+  const probeTimeout = Math.min(Math.max(200, Number(timeoutMs) || 2500), 2500);
+  await new Promise((resolve) => {
+    let settled = false;
+    const sock = net.connect({ host: '127.0.0.1', port: listenerPort });
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve();
+    };
+    sock.setTimeout(probeTimeout);
+    sock.once('connect', () => {
+      sock.write('GET http://www.gstatic.com/generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n');
+    });
+    sock.once('data', done);
+    sock.once('end', done);
+    sock.once('close', done);
+    sock.once('error', done);
+    sock.once('timeout', done);
+  });
+
+  await new Promise((r) => setTimeout(r, 80));
+
+  try {
+    const st = statSync(logFile, { throwIfNoEntry: false });
+    if (!st || st.size === 0) return null;
+    const maxBytes = 16384;
+    let readPos;
+    let readLen;
+    if (st.size < startOffset) {
+      readLen = Math.min(maxBytes, st.size);
+      readPos = st.size - readLen;
+    } else {
+      const delta = st.size - startOffset;
+      if (delta <= 0) return null;
+      readLen = Math.min(maxBytes, delta);
+      readPos = st.size - readLen;
+    }
+
+    const buf = Buffer.allocUnsafe(readLen);
+    let fd = null;
+    let bytesRead = 0;
+    try {
+      fd = openSync(logFile, 'r');
+      bytesRead = readSync(fd, buf, 0, readLen, readPos);
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+    if (bytesRead <= 0) return null;
+
+    const text = buf.toString('utf8', 0, bytesRead);
+    const marker = `dial p_${proxyId} `;
+    const lines = text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.includes(marker) || !line.includes('error: ')) continue;
+      const m = line.match(/error:\s*((?:\\"|[^"])+?)(?:"\s*$|$)/);
+      if (!m) continue;
+      const cleaned = m[1]
+        .replace(/\\"/g, '"')
+        .replace(/^[^\s]+:\d+\s+connect error:\s*/i, '')
+        .trim();
+      if (cleaned) return cleaned.slice(0, 180);
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
 export async function testProxyNode(store, proxyId, {
   dataDir = resolveDataDir(),
   checkIp = false,
@@ -968,7 +1439,7 @@ export async function testProxyNode(store, proxyId, {
 
     const rt = readProxyRuntime(dataDir);
     try {
-      const testUrl = encodeURIComponent('https://www.gstatic.com/generate_204');
+      const testUrl = encodeURIComponent(DELAY_TEST_URL);
       const r = await fetch(`http://127.0.0.1:${rt.ctrlPort}/proxies/${encodeURIComponent(`p_${proxyId}`)}/delay?timeout=${timeoutMs}&url=${testUrl}`, {
         headers: { Authorization: `Bearer ${rt.secret}` },
         signal: AbortSignal.timeout(timeoutMs + 1500),
@@ -977,7 +1448,18 @@ export async function testProxyNode(store, proxyId, {
       if (!r.ok || typeof j.delay !== 'number') {
         node.latencyMs = null;
         node.lastTestedAt = nowIso;
-        node.lastError = j.message || `测速失败 (HTTP ${r.status})`;
+        const rawMsg = String(j.message || '').trim();
+        if (r.status === 504 || /timeout|timed\s*out|deadline/i.test(rawMsg)) {
+          node.lastError = '连接超时';
+        } else if (r.status === 503) {
+          let detail = null;
+          if (rt.listeners?.[proxyId]) {
+            detail = await probeMihomoNodeError(proxyId, rt.listeners[proxyId], dataDir, Math.min(timeoutMs, 2500));
+          }
+          node.lastError = detail || '连接或握手失败';
+        } else {
+          node.lastError = rawMsg || `测速失败 (HTTP ${r.status})`;
+        }
         return { ok: false, id: proxyId, error: node.lastError };
       }
 
@@ -1005,7 +1487,12 @@ export async function testProxyNode(store, proxyId, {
     } catch (e) {
       node.latencyMs = null;
       node.lastTestedAt = nowIso;
-      node.lastError = String(e?.message || e);
+      const errMsg = String(e?.message || e);
+      if (e?.name === 'TimeoutError' || e?.name === 'AbortError' || /timeout|aborted/i.test(errMsg)) {
+        node.lastError = '连接超时';
+      } else {
+        node.lastError = errMsg;
+      }
       return { ok: false, id: proxyId, error: node.lastError };
     }
   }
@@ -1021,7 +1508,7 @@ export async function testProxyNode(store, proxyId, {
 
   const t0 = performance.now();
   const res = await requestViaProxy({
-    url: 'https://www.gstatic.com/generate_204',
+    url: DELAY_TEST_URL,
     method: 'GET',
     proxyUrl: simple,
     timeoutMs,

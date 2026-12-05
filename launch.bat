@@ -97,6 +97,11 @@ if "%IS_RUNNING%"=="1" (
   echo [.] closed
 )
 
+if exist "%PLUGIN_DIR%\scripts\auto-patch.mjs" if exist "%NODE_EXE%" (
+  echo [.] checking post-update patches...
+  "%NODE_EXE%" "%PLUGIN_DIR%\scripts\auto-patch.mjs" --apply >NUL 2>&1
+)
+
 rem --------------------------------------------------------------- relay check
 if "%NO_RELAY%"=="1" (
   echo [.] relay disabled - hot switching OFF
@@ -244,6 +249,7 @@ if "%NO_RELAY%"=="0" (
 )
 
 echo [.] starting Antigravity...
+set "ELECTRON_RUN_AS_NODE="
 start "" "%EXE%" %PROXY_ARGS%
 
 rem Clear proxy env from launcher process so guardian respawns of relay-daemon never inherit it.

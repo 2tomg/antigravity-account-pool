@@ -48,7 +48,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const RELAY_BUILD_ID = (() => {
   try {
     const h = createHash('sha256');
-    for (const rel of ['relay.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs', 'lib/token-usage.mjs']) {
+    for (const rel of ['relay.mjs', 'relay-daemon.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-parser.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs', 'lib/token-usage.mjs', 'lib/autopatch.mjs']) {
       h.update(rel);
       h.update(readFileSync(join(__dirname, rel)));
     }

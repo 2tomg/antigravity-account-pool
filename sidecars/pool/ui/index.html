@@ -78,6 +78,14 @@
       </div>
     </header>
 
+    <section id="autopatch-banner" class="autopatch-banner glass-surface hidden" role="status" aria-live="polite">
+      <div class="autopatch-banner-body">
+        <span class="autopatch-banner-dot" aria-hidden="true"></span>
+        <span id="autopatch-banner-text" class="autopatch-banner-text">检测到补丁待更新</span>
+      </div>
+      <button id="autopatch-apply-btn" class="mini mini-accent" type="button">立即应用并重启</button>
+    </section>
+
     <!-- ----------------------------------------------------------- controls -->
     <section class="card glass-surface controls">
       <label class="switch-row">
@@ -119,6 +127,19 @@
           <button id="save-adv-settings" class="mini mini-accent" type="button">应用</button>
         </div>
         <p class="hint">仅判断 `gemini-5h` 与 `gemini-weekly` 双桶，Claude / GPT 独立池不触发切号。</p>
+        <div class="adv-autopatch">
+          <label class="switch-row switch-row-compact">
+            <span class="switch">
+              <input type="checkbox" id="auto-patch-toggle">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </span>
+            <span class="switch-label">Antigravity 更新后自动重打补丁</span>
+          </label>
+          <div class="adv-autopatch-row">
+            <span id="autopatch-status-text" class="adv-autopatch-status">检查客户端状态中…</span>
+            <button id="autopatch-check-btn" class="mini" type="button">检查/补丁</button>
+          </div>
+        </div>
       </details>
     </section>
 

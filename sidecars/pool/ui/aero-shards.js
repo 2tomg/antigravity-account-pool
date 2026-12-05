@@ -1825,9 +1825,28 @@ fn fs_main(@location(0) uv: vec2f, @builtin(position) pixel: vec4f) -> @location
         state.quiet = 0;
       };
 
-      const sizes = new ResizeObserver(resize);
+      let resizeTimer = 0;
+      let resizingUntil = 0;
+      const scheduleResize = () => {
+        resizingUntil = performance.now() + 180;
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          resizeTimer = 0;
+          resizingUntil = 0;
+          if (disposed) return;
+          resize();
+          wakeFn?.();
+        }, 180);
+      };
+      const sizes = new ResizeObserver(scheduleResize);
       sizes.observe(container);
-      cleanups.push(() => sizes.disconnect());
+      cleanups.push(() => {
+        if (resizeTimer) {
+          clearTimeout(resizeTimer);
+          resizeTimer = 0;
+        }
+        sizes.disconnect();
+      });
 
       const cam = { eye: [0, 0, CAMERA], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], focal: 1 };
 
@@ -2404,6 +2423,10 @@ fn fs_main(@location(0) uv: vec2f, @builtin(position) pixel: vec4f) -> @location
           state.last = 0;
           return;
         }
+        if (resizingUntil > 0 && now < resizingUntil) {
+          state.last = 0;
+          return;
+        }
         const minInterval = 28;
         if (lastDrawAt > 0 && (now - lastDrawAt) < minInterval) {
           raf = requestAnimationFrame(tick);
@@ -2512,7 +2535,7 @@ fn fs_main(@location(0) uv: vec2f, @builtin(position) pixel: vec4f) -> @location
         else state.quiet += 1;
         state.seen = themeRevision;
         if (state.quiet > 30) return;
-        resize();
+        if (!resizeTimer && now >= resizingUntil) resize();
         render(dt, reduced);
         if (!disposed && state.visible && !document.hidden) {
           raf = requestAnimationFrame(tick);

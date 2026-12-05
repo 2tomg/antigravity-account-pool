@@ -536,9 +536,9 @@ function decodeURIComponentSafe(s) {
   }
 }
 
-function applyTransportOpts(cfg, { netType, host, path, serviceName, headerType }) {
+function applyTransportOpts(cfg, { netType, host, path, serviceName, headerType, mode = '', extra = '' }) {
   const net = String(netType || 'tcp').toLowerCase();
-  cfg.network = net === 'httpupgrade' ? 'ws' : net;
+  cfg.network = net === 'httpupgrade' ? 'ws' : (net === 'splithttp' ? 'xhttp' : net);
   if (net === 'ws' || net === 'httpupgrade') {
     const wsOpts = { path: path || '/' };
     if (host) wsOpts.headers = { Host: host };
@@ -558,6 +558,24 @@ function applyTransportOpts(cfg, { netType, host, path, serviceName, headerType 
     if (path) ho.path = String(path).split(',').map((s) => s.trim()).filter(Boolean);
     if (host) ho.headers = { Host: String(host).split(',').map((s) => s.trim()).filter(Boolean) };
     if (Object.keys(ho).length) cfg['http-opts'] = ho;
+  } else if (net === 'xhttp' || net === 'splithttp') {
+    const xo = { path: path || '/' };
+    if (host) xo.host = host;
+    if (mode) xo.mode = mode;
+    if (extra) {
+      try {
+        const ex = JSON.parse(extra);
+        if (ex && typeof ex === 'object' && !Array.isArray(ex)) {
+          if (ex.noGRPCHeader !== undefined) xo['no-grpc-header'] = Boolean(ex.noGRPCHeader);
+          if (ex.xPaddingBytes) xo['x-padding-bytes'] = String(ex.xPaddingBytes);
+          if (ex.scMaxEachPostBytes) xo['sc-max-each-post-bytes'] = ex.scMaxEachPostBytes;
+          if (ex.headers && typeof ex.headers === 'object' && !Array.isArray(ex.headers)) xo.headers = ex.headers;
+          if (ex.reuseSettings && typeof ex.reuseSettings === 'object') xo['reuse-settings'] = ex.reuseSettings;
+          if (ex.downloadSettings && typeof ex.downloadSettings === 'object') xo['download-settings'] = ex.downloadSettings;
+        }
+      } catch { /* ignore malformed extra JSON */ }
+    }
+    cfg['xhttp-opts'] = xo;
   }
 }
 
@@ -568,9 +586,10 @@ function parseVlessUri(line) {
 
   const security = (u.params.get('security') || 'none').toLowerCase();
   const flow = u.params.get('flow') || '';
+  const encryption = (u.params.get('encryption') || '').trim();
   const sni = u.params.get('sni') || u.params.get('peer') || '';
   const fp = u.params.get('fp') || '';
-  const pbk = u.params.get('pbk') || '';
+  const pbk = (u.params.get('pbk') || '').trim().replace(/ /g, '+');
   const sid = u.params.get('sid') || '';
   const alpnRaw = u.params.get('alpn') || '';
   const allowInsecure = ['1', 'true'].includes(String(u.params.get('allowInsecure') || u.params.get('insecure') || '').toLowerCase());
@@ -579,6 +598,8 @@ function parseVlessUri(line) {
   const path = u.params.get('path') || '';
   const serviceName = u.params.get('serviceName') || '';
   const headerType = u.params.get('headerType') || '';
+  const mode = (u.params.get('mode') || '').trim();
+  const extra = (u.params.get('extra') || '').trim();
 
   const cfg = {
     name: (u.name || `${u.host}:${u.port}`).trim(),
@@ -590,15 +611,17 @@ function parseVlessUri(line) {
     tls: security === 'tls' || security === 'reality' || security === 'xtls',
   };
   if (flow) cfg.flow = flow;
+  if (encryption && encryption.toLowerCase() !== 'none') cfg.encryption = encryption;
   if (sni) cfg.servername = sni;
   if (fp) cfg['client-fingerprint'] = fp;
   if (allowInsecure) cfg['skip-cert-verify'] = true;
   if (alpnRaw) cfg.alpn = alpnRaw.split(',').map((s) => s.trim()).filter(Boolean);
   if (security === 'reality' && pbk) {
-    cfg['reality-opts'] = { 'public-key': pbk };
+    cfg['reality-opts'] = { 'public-key': pbk, 'support-x25519mlkem768': true };
     if (sid) cfg['reality-opts']['short-id'] = String(sid);
+    if (!cfg['client-fingerprint']) cfg['client-fingerprint'] = 'chrome';
   }
-  applyTransportOpts(cfg, { netType: type, host, path, serviceName, headerType });
+  applyTransportOpts(cfg, { netType: type, host, path, serviceName, headerType, mode, extra });
   return cfg;
 }
 

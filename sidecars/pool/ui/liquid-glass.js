@@ -82,6 +82,10 @@
     function clearRectCaches() {
       activeCardRect = null;
       activeMagRect = null;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
     }
     window.addEventListener('scroll', clearRectCaches, { passive: true, capture: true });
     window.addEventListener('resize', clearRectCaches, { passive: true });
@@ -260,8 +264,21 @@
     }, { passive: true });
   }
 
+  function attachResizeClass() {
+    let resizeTimer = 0;
+    window.addEventListener('resize', () => {
+      document.documentElement.classList.add('is-resizing');
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = 0;
+        document.documentElement.classList.remove('is-resizing');
+      }, 160);
+    }, { passive: true });
+  }
+
   function boot() {
     syncHostTheme();
+    attachResizeClass();
     attachCursorLight();
 
     window.addEventListener('message', (ev) => {

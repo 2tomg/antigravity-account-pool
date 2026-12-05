@@ -70,6 +70,7 @@ function emptyPool() {
       preferTierBonus: { ULTRA: 2000, PRO: 1000 },
       multiConversationMode: 'isolate',
       tokenRange: 'all',
+      autoPatchOnUpdate: true,
     },
     conversationBindings: {},
     accounts: [],

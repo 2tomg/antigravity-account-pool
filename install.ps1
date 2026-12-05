@@ -155,7 +155,7 @@ if ($DryRun) {
     $scriptsDst = Join-Path $Target 'scripts'
     if (Test-Path $scriptsSrc) {
         if (-not (Test-Path $scriptsDst)) { New-Item -ItemType Directory -Path $scriptsDst -Force | Out-Null }
-        foreach ($f in @('cred-read.ps1', 'cred-write.ps1', 'cred-delete.ps1')) {
+        foreach ($f in @('cred-read.ps1', 'cred-write.ps1', 'cred-delete.ps1', 'auto-patch.mjs')) {
             $s = Join-Path $scriptsSrc $f
             if (Test-Path $s) {
                 Copy-Item -Force -LiteralPath $s -Destination (Join-Path $scriptsDst $f)

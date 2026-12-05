@@ -54,12 +54,18 @@ import { parseProxyText, fetchSubscription } from './lib/proxy-parser.mjs';
 import {
   loadProxyStore, saveProxyStore, pruneProxyStore,
   publicProxyNode, publicProxySubscription, getAccountProxySetting,
-  resolveEffectiveProxyNode, resolveEffectiveAppProxyNode, upsertImportedProxies,
+  resolveEffectiveProxyNode, resolveEffectiveAppProxyNode, upsertImportedProxies, updateProxyNode,
   installMihomoCore, syncProxyCore, getProxyCoreStatus, readProxyRuntime,
   resolveAccountProxyUrl, resolveAppProxyUrl, testProxyNode,
 } from './lib/proxy-manager.mjs';
+import {
+  getPatchStatus, applyAllPatches, ensureAutoUpdateEnabled,
+  loadAutopatchState, saveAutopatchState,
+  resolveStandaloneNodeExe, cleanChildEnv,
+} from './lib/autopatch.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = dirname(dirname(__dirname));
 const UI_DIR = join(__dirname, 'ui');
 const UI_FONTS_DIR = join(UI_DIR, 'fonts');
 const uiAssetCache = new Map(); // filename -> { mtimeMs, text }
@@ -613,6 +619,7 @@ export async function buildStatePayload({ slim = false } = {}) {
     appProxyId: state.proxyStore.appProxyId ?? null,
     appProxy,
     proxyCore,
+    patchStatus: safeGetPatchStatus(),
     tokenUsage: tokenUsageByRange[activeRange],
     tokenUsageByRange,
     accounts: state.pool.accounts.map((a) => {
@@ -785,6 +792,100 @@ async function maybeAutoSwitch(reason = 'poll', { cascadeId = null, resumeMessag
   return { action: res.ok ? 'switched' : 'failed', result: res, candidate: best };
 }
 
+// ------------------------------------------------------------ auto repatch
+
+let autopatchInFlight = false;
+
+function safeGetPatchStatus(opts = {}) {
+  try {
+    return getPatchStatus({ dataDir: DATA_DIR, ...opts });
+  } catch (e) {
+    const msg = e?.message || String(e);
+    log(`patchStatus check failed: ${msg}`);
+    return {
+      ok: false,
+      installed: false,
+      version: null,
+      appUpdateEnabled: false,
+      asarPatched: false,
+      lsPatched: false,
+      needsRepatch: false,
+      staged: false,
+      error: msg,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+function spawnSwapAndRelaunch({ relaunch = true } = {}) {
+  const scriptPath = join(PLUGIN_ROOT, 'scripts', 'auto-patch.mjs');
+  if (!existsSync(scriptPath)) {
+    throw new Error(`auto-patch script not found: ${scriptPath}`);
+  }
+  const nodeExe = resolveStandaloneNodeExe();
+  if (!nodeExe) {
+    throw new Error('standalone node.exe not found; staged patches will apply on next Antigravity launch');
+  }
+  const args = [scriptPath, '--swap-and-relaunch'];
+  if (!relaunch) args.push('--no-relaunch');
+  const child = spawn(nodeExe, args, {
+    detached: true,
+    env: cleanDaemonEnv(),
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+  return child.pid ?? null;
+}
+
+async function maybeAutoRepatchAfterUpdate() {
+  if (autopatchInFlight || process.platform !== 'win32') return { ok: true, skipped: 'platform-or-busy' };
+  if (state.pool?.settings?.autoPatchOnUpdate === false) return { ok: true, skipped: 'disabled' };
+  autopatchInFlight = true;
+  try {
+    const ps = safeGetPatchStatus();
+    if (!ps.ok || !ps.installed || !ps.needsRepatch) return { ok: true, status: ps.ok ? 'clean' : 'unavailable', ps };
+
+    const apState = loadAutopatchState(DATA_DIR);
+    if (apState.lastAttemptFingerprint === ps.fingerprint) {
+      return { ok: true, skipped: 'already-attempted-fingerprint', ps };
+    }
+
+    if (!resolveStandaloneNodeExe()) {
+      log(`detected unpatched Antigravity v${ps.version} but standalone node.exe not found; staging patches for next launch`);
+      applyAllPatches({ dataDir: DATA_DIR, stageOnly: true, ensureUpdate: true, log });
+      return { ok: true, deferred: true, reason: 'no-standalone-node', ps };
+    }
+
+    let inFlight = {};
+    if (state.relay?.remote && state.relay?.url) {
+      const rh = await connectRemoteRelay(state.relay.url).catch(() => null);
+      inFlight = rh?.inFlightByAccount || {};
+    } else if (relayStatus().listening) {
+      inFlight = relayStatus().inFlightByAccount || {};
+    }
+    if (Object.keys(inFlight).length > 0) {
+      log(`detected unpatched Antigravity v${ps.version} while model turn in-flight; staging patches until idle`);
+      applyAllPatches({ dataDir: DATA_DIR, stageOnly: true, ensureUpdate: true, log });
+      return { ok: true, deferred: true, reason: 'in-flight', ps };
+    }
+
+    apState.lastAttemptFingerprint = ps.fingerprint;
+    apState.lastAttemptAt = new Date().toISOString();
+    saveAutopatchState(DATA_DIR, apState);
+
+    pushEvent('autopatch-start', { version: ps.version, asarPatched: ps.asarPatched, lsPatched: ps.lsPatched });
+    log(`detected unpatched Antigravity v${ps.version} after update; launching auto-patch swap & relaunch`);
+    const pid = spawnSwapAndRelaunch({ relaunch: true });
+    return { ok: true, relaunching: true, pid, ps };
+  } catch (e) {
+    log(`auto-repatch failed: ${e?.message || e}`);
+    return { ok: false, error: e?.message || String(e) };
+  } finally {
+    autopatchInFlight = false;
+  }
+}
+
 // ------------------------------------------------------------ poll loop
 
 let pollTimer = null;
@@ -796,6 +897,7 @@ function startPollLoop() {
     try {
       await poll();
       await maybeAutoSwitch('poll');
+      await maybeAutoRepatchAfterUpdate();
     } catch (e) {
       log(`poll loop error: ${e?.stack || e}`);
     }
@@ -1266,6 +1368,9 @@ app.api('/api/settings', async (body = {}) => {
   if (['5h', '7d', '30d', 'all'].includes(body.tokenRange)) {
     s.tokenRange = body.tokenRange;
   }
+  if (body.autoPatchOnUpdate !== undefined) {
+    s.autoPatchOnUpdate = Boolean(body.autoPatchOnUpdate);
+  }
   bumpRev();
   savePool(state.pool);
   relaySyncIfRemote().catch(() => {});
@@ -1276,6 +1381,7 @@ app.api('/api/settings', async (body = {}) => {
     pollSec: s.pollSec,
     multiConversationMode: s.multiConversationMode,
     tokenRange: s.tokenRange,
+    autoPatchOnUpdate: s.autoPatchOnUpdate,
   });
   return { ok: true, settings: s, state: await buildStatePayload({ slim: true }) };
 });
@@ -1496,6 +1602,55 @@ app.api('/api/diagnostics', async () => {
     },
   };
 }, 'GET');
+
+// ------------------------------------------------------------ autopatch routes
+
+app.api('/api/autopatch/status', async (body = {}) => {
+  try {
+    const force = body?.force !== false;
+    const patchStatus = getPatchStatus({ dataDir: DATA_DIR, force });
+    bumpRev();
+    return { ok: patchStatus.ok !== false, error: patchStatus.error || null, patchStatus, state: await buildStatePayload({ slim: true }) };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+});
+
+app.api('/api/autopatch/enable-update', async () => {
+  try {
+    const update = ensureAutoUpdateEnabled();
+    const patchStatus = getPatchStatus({ dataDir: DATA_DIR, force: true });
+    bumpRev();
+    pushEvent('autopatch-enable-update', { ok: update.ok, enabled: patchStatus.appUpdateEnabled });
+    return { ok: update.ok, update, patchStatus, state: await buildStatePayload({ slim: true }) };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+});
+
+app.api('/api/autopatch/apply', async (body = {}) => {
+  try {
+    const relaunch = body?.relaunch !== false;
+    const res = applyAllPatches({ dataDir: DATA_DIR, stageOnly: false, ensureUpdate: true, log });
+    if (!res.ok) {
+      return { ok: false, error: res.error || 'autopatch failed', ...res };
+    }
+    if (res.locked && relaunch && process.platform === 'win32') {
+      const apState = loadAutopatchState(DATA_DIR);
+      apState.lastAttemptFingerprint = res.patchStatus?.fingerprint ?? null;
+      apState.lastAttemptAt = new Date().toISOString();
+      saveAutopatchState(DATA_DIR, apState);
+      const pid = spawnSwapAndRelaunch({ relaunch: true });
+      pushEvent('autopatch-relaunch', { version: res.version, pid });
+      return { ok: true, relaunching: true, pid, patchStatus: res.patchStatus };
+    }
+    bumpRev();
+    pushEvent('autopatch-apply', { version: res.version, locked: res.locked, staged: res.staged });
+    return { ok: true, relaunching: false, ...res, state: await buildStatePayload({ slim: true }) };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+});
 
 // --------------------------------------------------------------- proxy routes
 
@@ -1733,6 +1888,64 @@ app.api('/api/proxies/delete', async (body = {}) => {
   await afterProxyMutation();
   pushEvent('proxy-delete', { name: gone.name });
   return { ok: true, state: await buildStatePayload({ slim: true }) };
+});
+
+app.api('/api/proxies/get', async (body = {}) => {
+  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  const id = String(body.id || '').trim();
+  const node = state.proxyStore.proxies.find((p) => p.id === id);
+  if (!node) return { ok: false, error: '代理节点不存在' };
+  return {
+    ok: true,
+    node: {
+      id: node.id,
+      name: node.name,
+      type: node.type,
+      server: node.server,
+      port: node.port,
+      sourceFormat: node.sourceFormat || 'unknown',
+      subscriptionId: node.subscriptionId ?? null,
+      config: node.config || {},
+    },
+  };
+});
+
+app.api('/api/proxies/update', async (body = {}) => {
+  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  const id = String(body.id || '').trim();
+  const res = updateProxyNode(state.proxyStore, id, {
+    name: body.name,
+    type: body.type,
+    server: body.server,
+    port: body.port,
+    fields: body.fields,
+    rawConfig: body.rawConfig,
+  });
+  if (!res.ok) return { ok: false, error: res.error };
+
+  const { core: syncRes, status: core } = await afterProxyMutation();
+  let testResult = null;
+  if (body.testAfterSave) {
+    testResult = await testProxyNode(state.proxyStore, res.node.id, { checkIp: true, log });
+    saveProxyStore(state.proxyStore);
+    bumpRev();
+  }
+
+  pushEvent('proxy-update', {
+    name: res.node.name,
+    type: res.node.type,
+    server: res.node.server,
+    port: res.node.port,
+  });
+  return {
+    ok: true,
+    node: publicProxyNode(res.node, readProxyRuntime()),
+    connChanged: res.connChanged,
+    core,
+    coreSyncError: syncRes?.ok === false ? (syncRes.error || null) : null,
+    testResult,
+    state: await buildStatePayload({ slim: true }),
+  };
 });
 
 app.api('/api/proxies/test', async (body = {}) => {
@@ -2043,12 +2256,8 @@ function buildRelayStatus() {
   };
 }
 
-function cleanDaemonEnv() {
-  const env = { ...process.env };
-  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
-    delete env[k];
-  }
-  return env;
+function cleanDaemonEnv(opts = {}) {
+  return cleanChildEnv(opts);
 }
 
 async function replaceStaleRelayDaemon(wantedUrl, port, existingHealth) {
@@ -2084,9 +2293,11 @@ async function replaceStaleRelayDaemon(wantedUrl, port, existingHealth) {
 
   try {
     const daemonPath = join(dirname(fileURLToPath(import.meta.url)), 'relay-daemon.mjs');
-    const child = spawn(process.execPath, [daemonPath, '--port', String(port)], {
+    const standaloneNode = resolveStandaloneNodeExe();
+    const nodeExe = standaloneNode || process.execPath;
+    const child = spawn(nodeExe, [daemonPath, '--port', String(port)], {
       detached: true,
-      env: cleanDaemonEnv(),
+      env: cleanDaemonEnv({ keepElectronRunAsNode: !standaloneNode && Boolean(process.versions?.electron) }),
       stdio: 'ignore',
       windowsHide: true,
     });
@@ -2124,11 +2335,12 @@ async function ensureRelayAlive() {
 
   try {
     const daemonPath = join(dirname(fileURLToPath(import.meta.url)), 'relay-daemon.mjs');
-    const nodeExe = process.execPath;
+    const standaloneNode = resolveStandaloneNodeExe();
+    const nodeExe = standaloneNode || process.execPath;
     const port = Number(new URL(url).port) || 18090;
     const child = spawn(nodeExe, [daemonPath, '--port', String(port)], {
       detached: true,
-      env: cleanDaemonEnv(),
+      env: cleanDaemonEnv({ keepElectronRunAsNode: !standaloneNode && Boolean(process.versions?.electron) }),
       stdio: 'ignore',
       windowsHide: true,
     });
@@ -2208,6 +2420,8 @@ async function boot() {
 
   startPollLoop();
   setTimeout(() => { poll().catch(() => {}); }, 1000);
+  const autoPatchTimer = setTimeout(() => { maybeAutoRepatchAfterUpdate().catch(() => {}); }, 5000);
+  autoPatchTimer.unref?.();
 
   const relayPort = Number(process.env.ANTIGRAVITY_POOL_RELAY_PORT || 18090);
   const wantedUrl = `http://127.0.0.1:${relayPort}`;

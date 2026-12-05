@@ -19,8 +19,9 @@
 import { startRelay, stopRelay, relayStatus, RELAY_BUILD_ID } from './relay.mjs';
 import { DATA_DIR } from './lib/pool.mjs';
 import {
-  loadProxyStore, findCoreBinary, syncProxyCore, readProxyRuntime, pingMihomo,
+  loadProxyStore, findCoreBinary, syncProxyCore,
 } from './lib/proxy-manager.mjs';
+import { getPatchStatus, applyAllPatches, isAntigravityRunning } from './lib/autopatch.mjs';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -114,14 +115,10 @@ async function ensureMihomoReady() {
     if (!store?.proxies?.length) return;
     const core = findCoreBinary(store, DATA_DIR);
     if (!core.found) return;
-    const rt = readProxyRuntime(DATA_DIR);
-    const ping = rt?.ctrlPort ? await pingMihomo(rt.ctrlPort, rt.secret) : { alive: false };
-    if (!ping.alive || !Object.keys(rt?.listeners || {}).length) {
-      await syncProxyCore(store, {
-        dataDir: DATA_DIR,
-        log: (m) => console.log(`[mihomo] ${m}`),
-      });
-    }
+    await syncProxyCore(store, {
+      dataDir: DATA_DIR,
+      log: (m) => console.log(`[mihomo] ${m}`),
+    });
   } catch (e) {
     console.error(`[mihomo] sync skipped: ${e?.message || e}`);
   }
@@ -132,6 +129,8 @@ async function main() {
     const h = await probeHealth(PORT);
     if (h && h.buildId !== RELAY_BUILD_ID) {
       await stopStaleRelay(PORT, h);
+    } else if (h) {
+      await ensureMihomoReady();
     }
     process.exit(0);
   }
@@ -171,10 +170,30 @@ async function main() {
 
   let restarting = false;
   let lastMihomoCheck = 0;
+  let lastAutopatchCheck = 0;
   const watchdog = setInterval(async () => {
     if (Date.now() - lastMihomoCheck > 30000) {
       lastMihomoCheck = Date.now();
       ensureMihomoReady().catch(() => {});
+    }
+    if (process.platform === 'win32' && Date.now() - lastAutopatchCheck > 15000) {
+      lastAutopatchCheck = Date.now();
+      try {
+        const ps = getPatchStatus({ dataDir: DATA_DIR });
+        if (ps.installed && (ps.needsRepatch || ps.staged) && !isAntigravityRunning()) {
+          const res = applyAllPatches({
+            dataDir: DATA_DIR,
+            stageOnly: false,
+            ensureUpdate: true,
+            log: (m) => console.log(`[autopatch] ${m}`),
+          });
+          if (res.ok) {
+            console.log(`[autopatch] unlocked swap complete (v${res.version}, asar=${res.asar?.status}, ls=${res.ls?.status})`);
+          }
+        }
+      } catch (e) {
+        console.error(`[autopatch] daemon check error: ${e?.message || e}`);
+      }
     }
     if (restarting) return;
     if (relayStatus().listening) return;
