@@ -9,6 +9,7 @@
  */
 
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
+let loadedUiVersion = null;
 const CURRENT_CONV_ID = window.sidecar?.conversationId
   || new URLSearchParams(location.search).get('conversationId')
   || null;
@@ -59,6 +60,11 @@ const dom = {
   autoPatchToggle: el('auto-patch-toggle'),
   autopatchStatusText: el('autopatch-status-text'),
   autopatchCheckBtn: el('autopatch-check-btn'),
+  autopatchRestoreBtn: el('autopatch-restore-btn'),
+  geminiApiKey: el('gemini-api-key'),
+  saveGeminiKey: el('save-gemini-key'),
+  clearGeminiKey: el('clear-gemini-key'),
+  geminiKeyStatus: el('gemini-key-status'),
   convCard: el('conv-card'),
   convToggle: el('conv-toggle'),
   convBadge: el('conv-badge'),
@@ -90,6 +96,8 @@ const dom = {
   tokenRangeToggle: el('token-range-toggle'),
   tokenRangeExpandHint: el('token-range-expand-hint'),
   tokenRangeTotal: el('token-range-total'),
+  tokenSpeedPill: el('token-speed-pill'),
+  tokenSpeedText: el('token-speed-text'),
   tokenRangeMeta: el('token-range-meta'),
   tokenRangeSub: el('token-range-sub'),
   tokenRangeDetailWrap: el('token-range-detail-wrap'),
@@ -143,13 +151,12 @@ const TOKEN_RANGE_LABELS = {
   all: '永久',
 };
 let activeTokenRange = 'all';
-let userPickedTokenRange = false;
+let lastServerTokenRange = null;
 let tokenCardExpanded = false;
 try {
   const savedRange = localStorage.getItem('ag_pool_token_range');
   if (savedRange && savedRange in TOKEN_RANGE_LABELS) {
     activeTokenRange = savedRange;
-    userPickedTokenRange = true;
   }
 } catch { /* ignore */ }
 
@@ -478,6 +485,14 @@ function fmtTokens(n) {
   return `${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B`;
 }
 
+function fmtSpeed(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1000) return `${(n / 1000).toFixed(2)}K`;
+  if (n >= 100) return String(Math.round(n));
+  return n.toFixed(1);
+}
+
 function fmtTokensExact(n) {
   const v = Number(n || 0);
   return Number.isFinite(v) ? Math.max(0, Math.round(v)).toLocaleString('en-US') : '0';
@@ -690,12 +705,46 @@ function renderHeader(state) {
 
 function renderMode(relay, tokenUsage = null) {
   const badgeText = dom.modeBadge.querySelector('span');
-  if (relay.active) {
+  const isCompliant = lastState?.compliance?.mode === 'compliant';
+  const apPort = lastState?.appProxy?.port ?? relay?.appProxyPort ?? 24088;
+
+  if (isCompliant) {
+    const autoSwTxt = lastState?.settings?.autoSwitch ? ' · 自动切号' : '';
+    if (lastState?.compliance?.legacyCloudCodeActive) {
+      badgeText.textContent = '合规直通';
+      dom.modeBadge.className = 'pill pill-mode-cold';
+      dom.modeText.textContent = `纯网络代理 :${apPort}${autoSwTxt} · 检测到旧 CLOUD_CODE_URL，重启后移除`;
+    } else if (lastState?.hostApp === 'mathmodel') {
+      const agy = lastState?.compliance?.agyCli;
+      if (agy?.installed) {
+        badgeText.textContent = 'ACP 合规';
+        dom.modeBadge.className = 'pill pill-mode-hot';
+        dom.modeText.textContent = `Antigravity CLI ${agy.version || ''} · ACP 直连 · 代理 :${apPort}${autoSwTxt}`.replace(/\s+/g, ' ').trim();
+      } else {
+        badgeText.textContent = '合规网关';
+        dom.modeBadge.className = 'pill pill-mode-hot';
+        dom.modeText.textContent = lastState?.compliance?.geminiApiKeyConfigured
+          ? `官方 Gemini API 桥 :${relay.port || 18090} · AI Studio Key 已就绪`
+          : `合规网关 :${relay.port || 18090} · 请安装 agy CLI 或配置 AI Studio Key`;
+      }
+    } else {
+      badgeText.textContent = '合规代理';
+      dom.modeBadge.className = 'pill pill-mode-hot';
+      dom.modeText.textContent = `纯网络代理 :${apPort}${autoSwTxt} · 未修改客户端运行时`;
+    }
+  } else if (relay.active) {
     badgeText.textContent = '热切换';
     dom.modeBadge.className = 'pill pill-mode-hot';
     dom.modeText.textContent = relay.port
       ? `中继 :${relay.port} · 切号不断会话`
       : '中继已接入 · 切号不断会话';
+  } else if (lastState?.hostApp === 'mathmodel' && relay.listening) {
+    badgeText.textContent = 'ACP 热切换';
+    dom.modeBadge.className = 'pill pill-mode-hot';
+    const agy = lastState?.compliance?.agyCli;
+    dom.modeText.textContent = relay.port
+      ? `Antigravity CLI ${agy?.version || ''} · 中继 :${relay.port} · 热切换不断会话`.replace(/\s+/g, ' ').trim()
+      : 'ACP 中继就绪 · 热切换不断会话';
   } else if (relay.listening) {
     badgeText.textContent = '需重启';
     dom.modeBadge.className = 'pill pill-mode-cold';
@@ -726,6 +775,69 @@ function renderMode(relay, tokenUsage = null) {
   }
 }
 
+let latestSpeedSnapshot = null;
+
+function renderTokenSpeed(speed, { fromState = false } = {}) {
+  if (!dom.tokenSpeedPill || !dom.tokenSpeedText) return;
+  if (fromState && latestSpeedSnapshot) {
+    if (!speed) return;
+    if ((latestSpeedSnapshot.seq ?? 0) > (speed.seq ?? 0)) return;
+    if (latestSpeedSnapshot.live && !speed.live && (latestSpeedSnapshot.seq ?? 0) === (speed.seq ?? 0)) return;
+  }
+  if (!fromState && speed) {
+    latestSpeedSnapshot = speed;
+  } else if (speed && !latestSpeedSnapshot) {
+    latestSpeedSnapshot = speed;
+  }
+
+  const s = speed || latestSpeedSnapshot || null;
+  let cls = 'token-speed-pill is-idle';
+  let text = '0 tok/s';
+  let title = '实时 Token 生成速度（通过中继调用模型时实时显示）';
+
+  if (s?.live) {
+    if (s.phase === 'prefill') {
+      cls = 'token-speed-pill is-prefill';
+      text = '等待首字…';
+      const waitSec = s.ttftMs ? ` · 已等待 ${(s.ttftMs / 1000).toFixed(1)}s` : '';
+      title = `正在等待模型首字输出${s.model ? ` (${s.model})` : ''}${waitSec}`;
+    } else {
+      cls = 'token-speed-pill is-live';
+      text = `${fmtSpeed(s.tokPerSec || 0)} tok/s`;
+      const conc = s.activeStreams > 1 ? ` (${s.activeStreams} 路并发)` : '';
+      const ttft = s.ttftMs !== null && s.ttftMs !== undefined ? ` · 首字 ${s.ttftMs}ms` : '';
+      title = `实时生成速度${conc}${s.model ? ` · ${s.model}` : ''}${ttft}`;
+    }
+  } else {
+    const last = s?.last || null;
+    const lastRate = last?.tokPerSec ?? s?.tokPerSec ?? 0;
+    if (last && lastRate > 0) {
+      cls = 'token-speed-pill is-recent';
+      text = `${fmtSpeed(lastRate)} tok/s`;
+      const sec = ((last.durationMs || 0) / 1000).toFixed(1);
+      const ttft = last.ttftMs !== null && last.ttftMs !== undefined ? ` · 首字 ${last.ttftMs}ms` : '';
+      const decodeInfo = last.decodeTokPerSec && Math.abs(last.decodeTokPerSec - lastRate) >= 15
+        ? ` · 输出流 ${fmtSpeed(last.decodeTokPerSec)} tok/s`
+        : '';
+      const peak = last.peakTokPerSec ? ` · 峰值 ${fmtSpeed(last.peakTokPerSec)} tok/s` : '';
+      title = `上次生成 ${fmtSpeed(lastRate)} tok/s（${last.model || s.model || 'unknown'} · ${fmtTokens(last.tokens || 0)} tok / ${sec}s${ttft}${decodeInfo}${peak}）`;
+    }
+  }
+
+  if (dom.tokenSpeedPill._lastClass !== cls) {
+    dom.tokenSpeedPill.className = cls;
+    dom.tokenSpeedPill._lastClass = cls;
+  }
+  if (dom.tokenSpeedText._lastText !== text) {
+    dom.tokenSpeedText.textContent = text;
+    dom.tokenSpeedText._lastText = text;
+  }
+  if (dom.tokenSpeedPill._lastTitle !== title) {
+    dom.tokenSpeedPill.title = title;
+    dom.tokenSpeedPill._lastTitle = title;
+  }
+}
+
 function renderTokenRangeBar(state) {
   if (!dom.tokenRangeBar) return;
   dom.tokenRangeBar.querySelectorAll('.tr-chip[data-range]').forEach((btn) => {
@@ -747,6 +859,8 @@ function renderTokenRangeBar(state) {
   if (dom.tokenRangeExpandHint) {
     dom.tokenRangeExpandHint.textContent = tokenCardExpanded ? '收起' : '明细';
   }
+
+  renderTokenSpeed(state?.tokenSpeed, { fromState: true });
 
   if (dom.tokenRangeTotal) {
     dom.tokenRangeTotal.textContent = total > 0 ? `${fmtTokens(total)} tok` : '0 tok';
@@ -991,12 +1105,27 @@ function buildAccountInnerHtml(a, state) {
   const inFlight = state.inFlightByAccount?.[a.id] ?? 0;
   const isBoundToCurrent = Boolean(CURRENT_CONV_ID && convBindings[CURRENT_CONV_ID] === a.id);
 
+  const isCompliant = state?.compliance?.mode === 'compliant';
+  const isHotSwitch = !isCompliant && Boolean(state?.relay?.active || (state?.hostApp === 'mathmodel' && state?.relay?.listening));
+  const isTosBlocked = Boolean(
+    (q.tosStrikes ?? 0) > 0
+    || q.forbidden
+    || /TOS_VIOLATION|服务条款/i.test(String(a.disabledReason || ''))
+  );
+  const appealUrl = state?.compliance?.appealUrl || 'https://forms.gle/hGzM9MEUv2azZsrb9';
+  const tosAppealRow = isTosBlocked ? `
+    <div class="tos-appeal-row">
+      <span class="tos-appeal-text">Antigravity 服务受限 · 其余 Google 服务正常</span>
+      <a class="mini mini-accent tos-appeal-link" href="${esc(appealUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(appealUrl)}">官方申诉表单</a>
+    </div>
+  ` : '';
+
   const proxies = state.proxies || [];
   const globalNode = state.globalProxyId ? proxies.find((p) => p.id === state.globalProxyId) : null;
   const effProxy = a.effectiveProxy || null;
-  const proxyBadge = effProxy?.direct
+  const proxyBadge = (!isCompliant && effProxy?.direct)
     ? '<span class="pill pill-proxy pill-proxy-direct" title="此账号强制直连，绕过全局代理">直连</span>'
-    : (effProxy?.name
+    : ((!isCompliant && effProxy?.name)
       ? `<span class="pill pill-proxy ${effProxy.inherited ? '' : 'pill-proxy-custom'}" title="${effProxy.inherited ? '跟随全局代理' : '独立代理节点'}：${esc(effProxy.name)}">${effProxy.inherited ? '全局 · ' : '独立 · '}${esc(effProxy.name)}</span>`
       : '');
   const curProxyValue = a.proxyMode === 'direct'
@@ -1008,7 +1137,7 @@ function buildAccountInnerHtml(a, state) {
     : (curProxyNode
       ? `[${String(curProxyNode.type || '').toUpperCase()}] ${curProxyNode.name}`
       : `跟随全局 (${globalNode ? globalNode.name : '直连'})`);
-  const proxySelectHtml = proxies.length ? `
+  const proxySelectHtml = (!isCompliant && proxies.length) ? `
     <div class="acct-proxy-row">
       <span class="acct-proxy-label">代理节点</span>
       ${renderGlassSelectTriggerHtml({
@@ -1096,12 +1225,13 @@ function buildAccountInnerHtml(a, state) {
     ` : ''}
 
     ${proxySelectHtml}
+    ${tosAppealRow}
 
     <div class="acct-foot">
       <span class="acct-source">${esc(srcText)}</span>
       <span class="acct-actions">
-        ${CURRENT_CONV_ID && !needsReauth && !a.disabled ? `<button class="mini ${isBoundToCurrent ? 'is-pinned' : ''}" data-act="bind-current" data-id="${esc(a.id)}" title="${isBoundToCurrent ? '点击解除当前对话绑定' : '仅将当前对话绑定到此账号'}">${isBoundToCurrent ? '已绑本对话' : '本对话'}</button>` : ''}
-        ${isActive || needsReauth || a.disabled ? '' : `<button class="mini mini-accent" data-act="switch" data-id="${esc(a.id)}">切换</button>`}
+        ${!isCompliant && CURRENT_CONV_ID && !needsReauth && !a.disabled ? `<button class="mini ${isBoundToCurrent ? 'is-pinned' : ''}" data-act="bind-current" data-id="${esc(a.id)}" title="${isBoundToCurrent ? '点击解除当前对话绑定' : '仅将当前对话绑定到此账号'}">${isBoundToCurrent ? '已绑本对话' : '本对话'}</button>` : ''}
+        ${isActive || needsReauth || a.disabled ? '' : `<button class="mini mini-accent" data-act="switch" data-id="${esc(a.id)}" title="${isHotSwitch ? '热切换至此账号（不中断会话并继承上下文）' : '切换至此账号'}">${isHotSwitch ? '热切换' : '切换'}</button>`}
         <button class="mini mini-ico" data-act="refresh-one" data-id="${esc(a.id)}" title="单独刷新此账号" aria-label="刷新此账号">
           <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
             <path d="M7 2.2a4.8 4.8 0 1 0 4.5 3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
@@ -1604,11 +1734,54 @@ function renderProxyCard(state) {
 }
 
 function renderPatchStatus(state) {
+  const advAutopatch = dom.autopatchStatusText?.closest('.adv-autopatch');
+  const isCompliant = state?.compliance?.mode === 'compliant';
+  const isHotSwitch = !isCompliant && Boolean(state?.relay?.active || (state?.hostApp === 'mathmodel' && state?.relay?.listening));
+  if (state?.hostApp === 'mathmodel') {
+    dom.autopatchBanner?.classList.add('hidden');
+    advAutopatch?.classList.add('hidden');
+    if (dom.autopatchStatusText) dom.autopatchStatusText.textContent = '当前运行于 MathModel Agent 独立托管模式';
+    return;
+  }
+  advAutopatch?.classList.remove('hidden');
+  const autoPatchRow = dom.autoPatchToggle?.closest('.switch-row');
   const s = state?.settings || {};
   if (dom.autoPatchToggle) {
     dom.autoPatchToggle.checked = s.autoPatchOnUpdate !== false;
   }
   const ps = state?.patchStatus;
+
+  if (isCompliant) {
+    autoPatchRow?.classList.add('hidden');
+    dom.autopatchCheckBtn?.classList.add('hidden');
+    if (!ps || !ps.installed) {
+      if (dom.autopatchStatusText) dom.autopatchStatusText.textContent = '未检测到本机桌面端安装';
+      dom.autopatchBanner?.classList.add('hidden');
+      dom.autopatchRestoreBtn?.classList.add('hidden');
+      return;
+    }
+    const verTxt = ps.version ? `v${ps.version}` : '桌面端';
+    const hasLegacyPatch = Boolean(ps.asarPatched || ps.lsPatched);
+    dom.autopatchRestoreBtn?.classList.toggle('hidden', !hasLegacyPatch);
+    if (dom.autopatchStatusText) {
+      dom.autopatchStatusText.textContent = hasLegacyPatch
+        ? `${verTxt} · 含旧版二进制补丁 · 可还原官方原版`
+        : `${verTxt} · 官方原版未修改 · 符合条款`;
+    }
+    if (dom.autopatchBanner) {
+      dom.autopatchBanner.classList.toggle('hidden', !hasLegacyPatch);
+      if (hasLegacyPatch && dom.autopatchBannerText && dom.autopatchApplyBtn) {
+        dom.autopatchBannerText.textContent = `${verTxt} 仍含旧版二进制补丁，还原为官方原版后完全合规`;
+        dom.autopatchApplyBtn.textContent = '还原官方原版';
+        dom.autopatchApplyBtn.dataset.mode = 'restore';
+      }
+    }
+    return;
+  }
+
+  autoPatchRow?.classList.remove('hidden');
+  dom.autopatchCheckBtn?.classList.remove('hidden');
+  dom.autopatchRestoreBtn?.classList.add('hidden');
   if (!ps || !ps.installed) {
     if (dom.autopatchStatusText) dom.autopatchStatusText.textContent = '未检测到本机桌面端安装';
     dom.autopatchBanner?.classList.add('hidden');
@@ -1639,13 +1812,33 @@ function renderPatchStatus(state) {
 }
 
 function render(state) {
+  if (state?.uiVersion) {
+    if (!loadedUiVersion) {
+      loadedUiVersion = state.uiVersion;
+    } else if (loadedUiVersion !== state.uiVersion) {
+      try {
+        const lastReload = Number(sessionStorage.getItem('ag_pool_ui_reload') || 0);
+        if (Date.now() - lastReload > 3000) {
+          sessionStorage.setItem('ag_pool_ui_reload', String(Date.now()));
+          location.reload();
+          return;
+        }
+      } catch {
+        location.reload();
+        return;
+      }
+    }
+  }
   const prevById = lastState?.accounts
     ? new Map(lastState.accounts.map((x) => [x.id, x]))
     : null;
   lastState = state;
   if (state?.rev) lastRev = state.rev;
-  if (!userPickedTokenRange && state?.settings?.tokenRange && state.settings.tokenRange in TOKEN_RANGE_LABELS) {
-    activeTokenRange = state.settings.tokenRange;
+  const srvRange = state?.settings?.tokenRange;
+  if (srvRange && srvRange in TOKEN_RANGE_LABELS && srvRange !== lastServerTokenRange) {
+    lastServerTokenRange = srvRange;
+    activeTokenRange = srvRange;
+    try { localStorage.setItem('ag_pool_token_range', srvRange); } catch { /* ignore */ }
   }
   if (prevById && Array.isArray(state?.accounts)) {
     for (const curr of state.accounts) {
@@ -1661,6 +1854,28 @@ function render(state) {
   renderRefreshState(state);
 
   const s = state.settings || {};
+  const isCompliant = state?.compliance?.mode === 'compliant';
+  const isHotSwitch = !isCompliant && Boolean(state?.relay?.active || (state?.hostApp === 'mathmodel' && state?.relay?.listening));
+  dom.autoSwitch.closest('.switch-row')?.classList.remove('hidden');
+  dom.multiConv.closest('.switch-row')?.classList.toggle('hidden', isCompliant);
+  dom.threshold.previousElementSibling?.classList.remove('hidden');
+  dom.threshold.classList.remove('hidden');
+  dom.convCard?.classList.toggle('hidden', isCompliant);
+
+  const c = state?.compliance || {};
+  if (dom.geminiKeyStatus) {
+    if (c.agyCli?.installed && lastState?.hostApp === 'mathmodel') {
+      dom.geminiKeyStatus.textContent = c.geminiApiKeyConfigured
+        ? `可选备用已配置 (${c.geminiApiKeyMasked || 'AIza...'}) · 当前优先走 agy ACP`
+        : `无需配置 · 当前直接通过 agy ${c.agyCli.version || ''} ACP 驱动`;
+    } else {
+      dom.geminiKeyStatus.textContent = c.geminiApiKeyConfigured
+        ? `已配置 (${c.geminiApiKeyMasked || 'AIza...'})`
+        : '未配置（填入 AIza... 后可直接驱动 MathModel）';
+    }
+  }
+  dom.clearGeminiKey?.classList.toggle('hidden', !c.geminiApiKeyConfigured);
+
   dom.autoSwitch.checked = Boolean(s.autoSwitch);
   dom.multiConv.checked = s.multiConversationMode !== 'shared';
   if (document.activeElement !== dom.threshold) {
@@ -1710,9 +1925,52 @@ function schedulePoll() {
   }, 15000);
 }
 
+let speedPollTimer = null;
+let speedPollInFlight = false;
+let lastSpeedSeq = null;
+let wasSpeedLive = false;
+
+function scheduleSpeedPoll(delayMs = 800) {
+  if (speedPollTimer) clearTimeout(speedPollTimer);
+  speedPollTimer = setTimeout(pollSpeedTick, delayMs);
+}
+
+async function pollSpeedTick() {
+  speedPollTimer = null;
+  if (document.hidden || speedPollInFlight) {
+    if (!document.hidden) scheduleSpeedPoll(1000);
+    return;
+  }
+  speedPollInFlight = true;
+  let nextDelay = 1500;
+  try {
+    const r = await api('/api/token-speed');
+    if (r && r.ok !== false) {
+      renderTokenSpeed(r);
+      const finished = (wasSpeedLive && !r.live)
+        || (lastSpeedSeq !== null && typeof r.seq === 'number' && r.seq > lastSpeedSeq);
+      wasSpeedLive = Boolean(r.live);
+      if (typeof r.seq === 'number') lastSpeedSeq = r.seq;
+      if (finished && !fastPollTimer) {
+        load({ silent: true, slim: true }).catch(() => {});
+      }
+      nextDelay = r.live ? 500 : 1500;
+    }
+  } catch {
+    nextDelay = 2500;
+  } finally {
+    speedPollInFlight = false;
+    if (!document.hidden) scheduleSpeedPoll(nextDelay);
+  }
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !fastPollTimer) {
-    load({ silent: true, slim: false });
+  if (!document.hidden) {
+    if (!fastPollTimer) load({ silent: true, slim: false });
+    scheduleSpeedPoll(50);
+  } else if (speedPollTimer) {
+    clearTimeout(speedPollTimer);
+    speedPollTimer = null;
   }
 });
 
@@ -2751,6 +3009,18 @@ dom.autoPatchToggle?.addEventListener('change', async () => {
 });
 
 async function triggerAutopatchAction(mode = 'apply') {
+  if (mode === 'restore') {
+    const r = await api('/api/autopatch/restore', {});
+    if (r.state) render(r.state);
+    if (r.ok) {
+      toast('已还原 Antigravity 官方原版文件', 'ok');
+    } else if (r.locked) {
+      toast('Antigravity 正在运行并占用文件，请关闭后运行 launch.ps1 -RestoreOfficial 或 scripts/auto-patch.mjs --restore', 'error', 6500);
+    } else {
+      toast(r.error || '还原失败', 'error', 5500);
+    }
+    return;
+  }
   if (mode === 'enable-update') {
     const r = await api('/api/autopatch/enable-update', {});
     if (r.state) render(r.state);
@@ -2769,6 +3039,53 @@ async function triggerAutopatchAction(mode = 'apply') {
     toast('客户端补丁与自动更新检查完成', 'ok');
   }
 }
+
+dom.autopatchRestoreBtn?.addEventListener('click', async () => {
+  dom.autopatchRestoreBtn.disabled = true;
+  try {
+    await triggerAutopatchAction('restore');
+  } finally {
+    dom.autopatchRestoreBtn.disabled = false;
+  }
+});
+
+dom.saveGeminiKey?.addEventListener('click', async () => {
+  const geminiApiKey = dom.geminiApiKey?.value?.trim() || '';
+  if (!geminiApiKey) {
+    toast('请先输入 Google AI Studio API Key (AIza...)', 'error');
+    dom.geminiApiKey?.focus();
+    return;
+  }
+  dom.saveGeminiKey.disabled = true;
+  try {
+    const r = await api('/api/settings', { geminiApiKey });
+    if (r.ok) {
+      if (dom.geminiApiKey) dom.geminiApiKey.value = '';
+      if (r.state) render(r.state);
+      toast('已保存 Google AI Studio API Key（合规直连已就绪）', 'ok');
+    } else {
+      toast(r.error || '保存 API Key 失败', 'error', 5000);
+    }
+  } finally {
+    dom.saveGeminiKey.disabled = false;
+  }
+});
+
+dom.clearGeminiKey?.addEventListener('click', async () => {
+  dom.clearGeminiKey.disabled = true;
+  try {
+    const r = await api('/api/settings', { geminiApiKey: '' });
+    if (r.ok) {
+      if (dom.geminiApiKey) dom.geminiApiKey.value = '';
+      if (r.state) render(r.state);
+      toast('已清除 Gemini 官方 API Key', 'ok');
+    } else {
+      toast(r.error || '清除失败', 'error');
+    }
+  } finally {
+    dom.clearGeminiKey.disabled = false;
+  }
+});
 
 dom.autopatchApplyBtn?.addEventListener('click', async () => {
   const mode = dom.autopatchApplyBtn.dataset.mode || 'apply';
@@ -2831,7 +3148,7 @@ dom.tokenRangeBar?.addEventListener('click', (ev) => {
   const nextRange = chip.dataset.range;
   if (!(nextRange in TOKEN_RANGE_LABELS) || nextRange === activeTokenRange) return;
   activeTokenRange = nextRange;
-  userPickedTokenRange = true;
+  lastServerTokenRange = nextRange;
   try { localStorage.setItem('ag_pool_token_range', nextRange); } catch { /* ignore */ }
   if (lastState) {
     renderHeader(lastState);
@@ -2957,7 +3274,8 @@ dom.accounts.addEventListener('click', async (ev) => {
 
   if (act === 'switch') {
     const snapshot = lastState ? JSON.parse(JSON.stringify(lastState)) : null;
-    const isHot = Boolean(lastState?.relay?.active);
+    const isCompliant = lastState?.compliance?.mode === 'compliant';
+    const isHot = !isCompliant && Boolean(lastState?.relay?.active || (lastState?.hostApp === 'mathmodel' && lastState?.relay?.listening));
     const targetAcct = lastState?.accounts?.find((a) => a.id === id);
 
     // Optimistic UI for instant hot switching
@@ -2977,8 +3295,18 @@ dom.accounts.addEventListener('click', async (ev) => {
       if (r.state) render(r.state);
       else await load({ silent: true });
       pulseActiveSwitch(id);
-      const mode = r.mode === 'hot' ? '热切换' : '已重启切换';
-      toast(`已切到 ${r.result?.email || targetAcct?.email || ''}（${mode}）`, 'ok');
+      const usedLevel = r.result?.usedLevel;
+      const mode = r.mode === 'hot'
+        ? '热切换'
+        : (usedLevel === 'cred-only' || r.mode === 'credential'
+          ? '凭据切换'
+          : (usedLevel === 'soft' || r.mode === 'soft' ? '平滑切换' : '已重启切换'));
+      toast(
+        r.mode === 'hot'
+          ? `已热切到 ${r.result?.email || targetAcct?.email || ''}（不中断会话，继承当前上下文）`
+          : `已切到 ${r.result?.email || targetAcct?.email || ''}（${mode}）`,
+        'ok'
+      );
     } else {
       if (snapshot) render(snapshot);
       toast(`切换失败：${r.result?.error || r.error || '未知错误'}`, 'error', 5500);
@@ -3359,18 +3687,22 @@ async function loadDiagnostics() {
       ? `${fmtTokens(tu.totalTokens)}（${tu.modelCount || 0} 个模型 · ${tu.requests || 0} 次）`
       : `${rangeLabel} ${fmtTokens(tuCur.totalTokens || 0)} / 永久 ${fmtTokens(tu.totalTokens)}（${tu.modelCount || 0} 个模型 · ${tu.requests || 0} 次）`)
     : '暂无记录';
+  const isMathModel = lastState?.hostApp === 'mathmodel';
+  const comp = r.compliance || {};
   const rows = [
     ['运行环境', envDesc],
+    ['合规模式', comp.mode === 'compliant' ? '开启（纯网络代理 + 官方 ACP / API）' : '兼容旧版'],
+    ['Antigravity CLI', comp.agyCli?.installed ? `已安装 ${comp.agyCli.version || ''} (agy acp)`.trim() : '未安装'],
+    ['Gemini 官方 Key', comp.geminiApiKeyConfigured ? (comp.geminiApiKeyMasked || '已配置') : (comp.agyCli?.installed ? '无需（走 agy ACP）' : '未配置')],
+    ['官方申诉表单', comp.appealUrl || 'https://forms.gle/hGzM9MEUv2azZsrb9'],
     ['账号数量', `${r.poolCount ?? 0}`],
-    ['多对话路由', `${r.multiConversationMode === 'shared' ? '全局共享' : '独立分流'}（绑定 ${r.bindingsCount ?? 0} 个）`],
-    ['中继状态', r.relay?.active ? `热切换在线 :${r.relay.port}` : (r.relay?.listening ? '就绪未接入' : '未启用')],
-    ['中继转发数', `${rh.stats?.requests ?? 0} 次（切号 ${rh.stats?.switched ?? 0}）`],
+    ['中继/网关状态', r.relay?.listening ? (comp.mode === 'compliant' ? (isMathModel ? `遥测/API 服务 :${r.relay.port}` : `纯网络代理 :${r.relay?.appProxyPort || 24088}`) : (r.relay?.active ? `热切换在线 :${r.relay.port}` : '就绪未接入')) : '未启用'],
     ['累计 Token', tokSummaryText],
     ['密钥缓存', `${cache.size ?? 0} 项 · 命中 ${cache.hits ?? 0} / 穿透 ${cache.misses ?? 0}`],
     ['本机凭据登录', r.backend?.credential?.email || '未读取'],
     ['内置代理引擎', r.proxy?.core?.running ? `mihomo ${r.proxy.core.version || ''} :${r.proxy.core.ctrlPort} (${r.proxy.nodeCount} 节点)` : (r.proxy?.core?.installed ? `已安装 (${r.proxy.nodeCount} 节点)` : '未安装')],
     ['全局 / 独立代理', `${r.proxy?.globalProxyName || '直连'} · 独立覆盖 ${r.proxy?.accountOverrides ?? 0} 个`],
-    ['客户端本地代理', r.relay?.appProxyUrl ? `${r.relay.appProxyUrl} (${r.appProxy?.attached ? '已接入' : '需通过 launch 启动'})` : '未启用'],
+    ['客户端本地代理', r.relay?.appProxyUrl ? `${r.relay.appProxyUrl} (${r.appProxy?.attached ? '已接入' : (isMathModel ? '仅 Antigravity 使用' : '需通过 launch 启动')})` : '未启用'],
     ['Sidecar 启动', fmtAgo(r.startedAt)],
   ];
   dom.diagBody.innerHTML = rows.map(([k, v]) =>
@@ -3440,3 +3772,4 @@ dom.logToggle.addEventListener('click', () => {
 
 load();
 schedulePoll();
+scheduleSpeedPoll(400);

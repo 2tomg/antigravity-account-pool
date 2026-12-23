@@ -75,16 +75,17 @@ export function accountHealth(account, { now = Date.now(), lowPct = LOW_PCT } = 
   }
 
   const expirySec = account?.tokenMeta?.expiryTimestamp ?? token?.expiry_timestamp ?? null;
-  if (expirySec) {
+  const hasRefresh = account?.tokenMeta?.hasRefresh ?? Boolean(token?.refresh_token);
+  if (expirySec && !hasRefresh) {
     const expMs = Number(expirySec) * 1000;
     const fetchedAt = q.fetchedAt ? Date.parse(q.fetchedAt) : 0;
     if (expMs < now && (!fetchedAt || fetchedAt < expMs)) {
       return {
         state: 'expired',
         label: '访问令牌过期',
-        detail: '等待刷新',
-        needsReauth: false,
-        severity: 2,
+        detail: '缺少刷新令牌，需重新授权',
+        needsReauth: true,
+        severity: 3,
       };
     }
   }

@@ -2,7 +2,7 @@
  * Unified multi-source account importer & sanitized exporter.
  *
  * All external account stores are strictly READ-ONLY:
- *   - antigravity-live : Windows Credential Manager (`gemini:antigravity`)
+ *   - antigravity-live : Windows Credential Manager (`gemini:antigravity-unified` / `gemini:antigravity`)
  *   - sub2api          : SUB2API_DIR (optional env var)
  *   - antigravity-tools: %USERPROFILE%\.antigravity_tools
  *   - custom-dir       : user-supplied folder containing accounts/*.json or *.json
@@ -12,8 +12,8 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { readCredential } from './cred.mjs';
-import { emailFromToken } from './pool.mjs';
+import { readCredential, DEFAULT_TARGET } from './cred.mjs';
+import { emailFromToken, sanitizePoolSettings } from './pool.mjs';
 import { publicAccountTokenUsage, summarizePoolTokenUsageByRange } from './token-usage.mjs';
 
 export const DEFAULT_SUB2API_DIR = process.env.SUB2API_DIR || null;
@@ -24,7 +24,7 @@ export const SOURCE_META = {
     id: 'antigravity-live',
     label: '当前 Antigravity 登录凭据',
     description: process.platform === 'win32'
-      ? '只读读取系统凭据库 gemini:antigravity 中当前已登录账号'
+      ? '只读读取系统凭据库（gemini:antigravity-unified / gemini:antigravity）中当前已登录账号'
       : '只读读取本机 ~/.gemini/jetski-standalone-oauth-token 当前登录账号',
   },
   sub2api: {
@@ -152,7 +152,7 @@ function scanJsonAccountDir(dir, sourceId) {
 
 function scanLiveCredential() {
   const out = {
-    path: 'Windows Credential Manager (gemini:antigravity)',
+    path: `Windows Credential Manager (${DEFAULT_TARGET})`,
     available: false,
     scanned: 1,
     records: [],
@@ -161,21 +161,25 @@ function scanLiveCredential() {
   };
   try {
     const rec = readCredential();
+    const targetName = rec?.target || DEFAULT_TARGET;
+    out.path = process.platform === 'win32'
+      ? `Windows Credential Manager (${targetName})`
+      : targetName;
     const b = rec?.blob;
     const t = b?.token;
     if (!b || !t?.refresh_token) {
-      out.skipped.push({ file: 'gemini:antigravity', reason: '无有效 refresh_token' });
+      out.skipped.push({ file: targetName, reason: '无有效 refresh_token' });
       return out;
     }
     const email = b.id_token_email || t.email || emailFromToken(t);
     if (!email) {
-      out.skipped.push({ file: 'gemini:antigravity', reason: '无法解析邮箱' });
+      out.skipped.push({ file: targetName, reason: '无法解析邮箱' });
       return out;
     }
     out.available = true;
     out.records.push({
       source: 'antigravity-live',
-      file: 'gemini:antigravity',
+      file: targetName,
       sourceId: 'credential-manager',
       email: String(email).trim(),
       name: null,
@@ -380,7 +384,7 @@ export function buildSanitizedExport(pool, proxyStore = null, tokenUsageStore = 
     exportedAt: new Date(nowMs).toISOString(),
     version: pool?.version ?? 2,
     activeId: pool?.activeId ?? null,
-    settings: pool?.settings ?? {},
+    settings: sanitizePoolSettings(pool?.settings),
     tokenUsage: tokenUsageStore ? {
       version: tokenUsageStore.version ?? 2,
       updatedAt: tokenUsageStore.updatedAt ?? null,

@@ -36,6 +36,28 @@ export const POOL_FILE = join(DATA_DIR, 'pool.json');
 export const BACKUP_DIR = join(DATA_DIR, 'backups');
 export const LOG_DIR = join(DATA_DIR, 'logs');
 export const OAUTH_CLIENTS_FILE = join(DATA_DIR, 'oauth-clients.json');
+export const OFFICIAL_TERMS_URL = 'https://antigravity.google/terms/';
+export const OFFICIAL_APPEAL_URL = 'https://forms.gle/hGzM9MEUv2azZsrb9';
+
+export function isValidGeminiApiKey(k) {
+  return /^AIza[0-9A-Za-z_-]{20,}$/.test(String(k || '').trim());
+}
+
+export function maskGeminiApiKey(k) {
+  const s = String(k || '').trim();
+  if (!s) return null;
+  if (s.length >= 12) return `${s.slice(0, 6)}...${s.slice(-4)}`;
+  return '***';
+}
+
+export function sanitizePoolSettings(settings = {}) {
+  const out = { ...(settings && typeof settings === 'object' ? settings : {}) };
+  const rawKey = typeof out.geminiApiKey === 'string' ? out.geminiApiKey.trim() : '';
+  delete out.geminiApiKey;
+  out.geminiApiKeyConfigured = isValidGeminiApiKey(rawKey);
+  out.geminiApiKeyMasked = maskGeminiApiKey(rawKey);
+  return out;
+}
 
 const SUB2API_DIR = process.env.SUB2API_DIR || null;
 
@@ -62,6 +84,7 @@ function emptyPool() {
     version: 2,
     activeId: null,
     settings: {
+      complianceMode: 'legacy',
       autoSwitch: true,
       thresholdPct: 8,
       cooldownSec: 120,
@@ -70,7 +93,9 @@ function emptyPool() {
       preferTierBonus: { ULTRA: 2000, PRO: 1000 },
       multiConversationMode: 'isolate',
       tokenRange: 'all',
-      autoPatchOnUpdate: true,
+      autoPatchOnUpdate: false,
+      geminiApiKey: '',
+      externalQuotaPoll: true,
     },
     conversationBindings: {},
     accounts: [],
@@ -103,8 +128,15 @@ export function loadPool() {
   if (!existsSync(POOL_FILE)) return emptyPool();
   try {
     const raw = JSON.parse(readFileSync(POOL_FILE, 'utf8'));
+    const rawSettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
     const pool = { ...emptyPool(), ...raw };
-    pool.settings = { ...emptyPool().settings, ...(raw.settings || {}) };
+    pool.settings = { ...emptyPool().settings, ...rawSettings };
+    pool.settings.complianceMode = rawSettings.complianceMode === 'compliant' ? 'compliant' : 'legacy';
+    pool.settings.autoPatchOnUpdate = Boolean(rawSettings.autoPatchOnUpdate);
+    pool.settings.externalQuotaPoll = rawSettings.localQuotaOnly === true ? false : true;
+    pool.settings.geminiApiKey = typeof pool.settings.geminiApiKey === 'string'
+      ? pool.settings.geminiApiKey.trim()
+      : '';
     if (pool.settings.multiConversationMode !== 'shared') {
       pool.settings.multiConversationMode = 'isolate';
     }
@@ -455,6 +487,7 @@ export async function upsertImportedAsync(pool, imported, { mode = 'merge' } = {
 const OAUTH_CLIENT_FP = {
   antigravity_enterprise: { idSha12: 'bf00c418024b', secretSha12: '1d2f041093fd' },
   antigravity_gcp: { idSha12: '69dee430c4e9', secretSha12: 'a2ddedc84850' },
+  antigravity_unified: { idSha12: '1705e6c67c95', secretSha12: '9a015b93b682' },
 };
 
 function sha12(val) {
@@ -547,6 +580,10 @@ export function resolveOAuthClients() {
       process.env.ANTIGRAVITY_OAUTH_GCP_ID,
       process.env.ANTIGRAVITY_OAUTH_GCP_SECRET,
     ],
+    antigravity_unified: [
+      process.env.ANTIGRAVITY_OAUTH_UNIFIED_ID,
+      process.env.ANTIGRAVITY_OAUTH_UNIFIED_SECRET,
+    ],
   };
   for (const [key, [id, sec]] of Object.entries(envMap)) {
     if (id && sec) out[key] = { client_id: String(id).trim(), client_secret: String(sec).trim() };
@@ -612,7 +649,7 @@ export const OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/aicode',
 ].join(' ');
 
-const UA = 'antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64)';
+const UA = 'antigravity/hub/2.40.1 (aidev_client; os_type=windows; arch=amd64)';
 const DAILY = 'https://daily-cloudcode-pa.googleapis.com';
 const SANDBOX = 'https://daily-cloudcode-pa.sandbox.googleapis.com';
 const PROD = 'https://cloudcode-pa.googleapis.com';
@@ -636,9 +673,18 @@ async function httpJson(url, opts, timeoutMs = 12000, { proxyUrl = null } = {}) 
   }
 }
 
-export async function refreshAccessToken(refreshToken, clientKey = 'antigravity_enterprise', { proxyUrl = null } = {}) {
-  const client = getOAuthClient(clientKey) || getOAuthClient('antigravity_enterprise');
-  if (!client?.client_id || !client?.client_secret) {
+export async function refreshAccessToken(refreshToken, clientKey = 'antigravity_enterprise', { proxyUrl = null, _httpJson = httpJson } = {}) {
+  const candidates = [];
+  const seenClientIds = new Set();
+  for (const candKey of [clientKey || 'antigravity_enterprise', ...Object.keys(OAUTH_CLIENT_FP)]) {
+    if (!candKey) continue;
+    const c = getOAuthClient(candKey);
+    if (c?.client_id && c?.client_secret && !seenClientIds.has(c.client_id)) {
+      seenClientIds.add(c.client_id);
+      candidates.push({ key: candKey, client: c });
+    }
+  }
+  if (candidates.length === 0) {
     return {
       ok: false,
       status: 0,
@@ -646,22 +692,38 @@ export async function refreshAccessToken(refreshToken, clientKey = 'antigravity_
       error: 'OAuth client credentials unavailable: ensure Antigravity is installed or configure oauth-clients.json / env vars',
     };
   }
-  const body = new URLSearchParams({
-    client_id: client.client_id,
-    client_secret: client.client_secret,
-    refresh_token: refreshToken,
-    grant_type: 'refresh_token',
-  });
-  const r = await httpJson('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  }, 12000, { proxyUrl });
-  if (!r.ok) {
+
+  for (let i = 0; i < candidates.length; i++) {
+    const { key: candKey, client } = candidates[i];
+    const body = new URLSearchParams({
+      client_id: client.client_id,
+      client_secret: client.client_secret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    });
+    const r = await _httpJson('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    }, 12000, { proxyUrl });
+    if (r.ok) {
+      return {
+        ok: true,
+        access_token: r.data.access_token,
+        expires_in: r.data.expires_in ?? 3599,
+        id_token: r.data.id_token ?? null,
+        token_type: r.data.token_type ?? 'Bearer',
+        scope: r.data.scope ?? null,
+        clientKey: candKey,
+      };
+    }
     if (r.status === 0) {
       return { ok: false, status: 0, network: true, error: r.error || 'network unreachable' };
     }
     const errCode = r.data?.error ?? null;
+    if (errCode === 'unauthorized_client' && i + 1 < candidates.length) {
+      continue;
+    }
     return {
       ok: false,
       status: r.status,
@@ -675,12 +737,12 @@ export async function refreshAccessToken(refreshToken, clientKey = 'antigravity_
     };
   }
   return {
-    ok: true,
-    access_token: r.data.access_token,
-    expires_in: r.data.expires_in ?? 3599,
-    id_token: r.data.id_token ?? null,
-    token_type: r.data.token_type ?? 'Bearer',
-    scope: r.data.scope ?? null,
+    ok: false,
+    status: 401,
+    network: false,
+    error: 'unauthorized_client',
+    tokenDead: false,
+    needsReauth: true,
   };
 }
 
@@ -1005,17 +1067,19 @@ export async function fetchQuotaForToken(token, {
   proxyUrl = null,
 } = {}) {
   const key = clientKey || token.oauth_client_key || 'antigravity_enterprise';
+  let activeClientKey = key;
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = Number(token.expiry_timestamp || 0);
   const canReuse = !forceRefreshToken
     && Boolean(token.access_token)
     && Number.isFinite(expSec)
-    && (expSec - nowSec > 180);
+    && (expSec - nowSec > 600);
 
   let accessToken = canReuse ? token.access_token : null;
   let expiresIn = canReuse ? Math.max(60, expSec - nowSec) : 3599;
   let idToken = token.id_token ?? null;
   let tokenRotated = false;
+  const rotatedFields = () => (tokenRotated ? { accessToken, expiresIn, idToken, clientKey: activeClientKey, tokenRotated: true } : {});
 
   const doRefresh = async () => {
     const ref = await refreshAccessToken(token.refresh_token, key, { proxyUrl });
@@ -1023,6 +1087,7 @@ export async function fetchQuotaForToken(token, {
     accessToken = ref.access_token;
     expiresIn = ref.expires_in ?? 3599;
     if (ref.id_token) idToken = ref.id_token;
+    if (ref.clientKey) activeClientKey = ref.clientKey;
     tokenRotated = true;
     return ref;
   };
@@ -1074,6 +1139,7 @@ export async function fetchQuotaForToken(token, {
           accessToken,
           expiresIn,
           idToken,
+          clientKey: activeClientKey,
           tokenRotated,
           attempts,
         };
@@ -1090,6 +1156,7 @@ export async function fetchQuotaForToken(token, {
           status: 403,
           forbidden: true,
           attempts,
+          ...rotatedFields(),
         };
       }
       if (r.status === 429) {
@@ -1137,6 +1204,7 @@ export async function fetchQuotaForToken(token, {
           accessToken,
           expiresIn,
           idToken,
+          clientKey: activeClientKey,
           tokenRotated,
           inlineCatalog: parsedCatalog,
           attempts,
@@ -1153,6 +1221,7 @@ export async function fetchQuotaForToken(token, {
         status: 403,
         forbidden: true,
         attempts,
+        ...rotatedFields(),
       };
     }
     if (r.status === 429 && !hit429) {
@@ -1170,6 +1239,7 @@ export async function fetchQuotaForToken(token, {
       forbidden: false,
       network: false,
       attempts,
+      ...rotatedFields(),
     };
   }
 
@@ -1179,6 +1249,7 @@ export async function fetchQuotaForToken(token, {
     error: 'all hosts failed',
     network: attempts.every((a) => a.status === 0),
     attempts,
+    ...rotatedFields(),
   };
 }
 
@@ -1296,15 +1367,25 @@ export function deriveHeadroom(buckets) {
 
   const vals = [five, week].filter((v) => v !== null && v !== undefined);
   if (!vals.length) {
-    if (modelMin === null || modelMin === undefined) {
+    let fallbackFrac = (modelMin !== null && modelMin !== undefined) ? Number(modelMin) : null;
+    if (fallbackFrac === null || !Number.isFinite(fallbackFrac)) {
+      const geminiFracs = (Array.isArray(buckets) ? buckets : [])
+        .filter((b) => /^gemini-/i.test(String(b?.bucketId || ''))
+          && b?.remainingFraction !== null
+          && b?.remainingFraction !== undefined
+          && Number.isFinite(Number(b.remainingFraction)))
+        .map((b) => Number(b.remainingFraction));
+      if (geminiFracs.length > 0) fallbackFrac = Math.min(...geminiFracs);
+    }
+    if (fallbackFrac === null || !Number.isFinite(fallbackFrac)) {
       return {
         headroom: null, headroomPct: null, binding: null,
         fiveHourPct: null, weeklyPct: null, complete: false,
       };
     }
     return {
-      headroom: modelMin,
-      headroomPct: Math.round(modelMin * 100),
+      headroom: fallbackFrac,
+      headroomPct: Math.round(fallbackFrac * 100),
       binding: 'model-fallback',
       fiveHourPct: null,
       weeklyPct: null,
@@ -1348,10 +1429,14 @@ export async function refreshAllQuotas(pool, {
 
   const staleMs = Math.max(5000, (pool.settings.pollSec ?? 60) * 1000 - 5000);
 
+  const nowSec = Math.floor(now / 1000);
   const todo = targets.filter((a) => {
     if (a.disabled && !filterSet) return isRecoveryProbeDue(a, { now, force });
     if (force || filterSet) return true;
     if (a.quota?.host === PROD) return true;
+    const expSec = Number(a.tokenMeta?.expiryTimestamp || 0);
+    const tokenExpiringSoon = Boolean(a.tokenMeta?.hasRefresh) && (!expSec || (expSec - nowSec) <= 600);
+    if (tokenExpiringSoon) return true;
     const at = a.quota?.fetchedAt ? Date.parse(a.quota.fetchedAt) : 0;
     return !at || now - at > staleMs;
   });
@@ -1413,6 +1498,7 @@ export async function refreshAllQuotas(pool, {
           expires_in: q.expiresIn,
           expiry_timestamp: Math.floor(Date.now() / 1000) + (q.expiresIn ?? 3599),
           ...(q.idToken ? { id_token: q.idToken } : {}),
+          ...(q.clientKey ? { oauth_client_key: q.clientKey } : {}),
         } : token;
 
         const cachedCat = acct.quota?.modelCatalog;
@@ -1579,6 +1665,20 @@ export async function refreshAllQuotas(pool, {
         completed++;
         onProgress?.({ completed, total, accountId: acct.id, ok: true, recovered: recoveredNow });
       } else {
+        if (q.tokenRotated && q.accessToken) {
+          const nextToken = {
+            ...token,
+            access_token: q.accessToken,
+            expires_in: q.expiresIn ?? 3599,
+            expiry_timestamp: Math.floor(Date.now() / 1000) + (q.expiresIn ?? 3599),
+            ...(q.idToken ? { id_token: q.idToken } : {}),
+            ...(q.clientKey ? { oauth_client_key: q.clientKey } : {}),
+          };
+          await encodeTokenAsync(nextToken)
+            .then((cipher) => { acct.tokenCipher = cipher; })
+            .catch(() => { /* keep existing cipher */ });
+          acct.tokenMeta = extractTokenMeta(nextToken);
+        }
         const network = Boolean(q.network);
         acct.quota = {
           ...(acct.quota || {}),

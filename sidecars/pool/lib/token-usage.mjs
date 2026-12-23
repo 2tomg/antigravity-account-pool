@@ -412,7 +412,62 @@ export function extractUsageByRegex(text) {
   return { usage: bestUsage, modelVersion };
 }
 
-export function attachUsageTap(stream, { path = '', headers = {}, requestModel = null, onUsage } = {}) {
+const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/g;
+
+function estimateChunkGeneratedTokens(obj) {
+  const zero = { totalEst: 0, outputEst: 0, thoughtEst: 0, hasFinishReason: false };
+  if (!obj || typeof obj !== 'object') return zero;
+  if (Array.isArray(obj)) {
+    let outputEst = 0;
+    let thoughtEst = 0;
+    let hasFinishReason = false;
+    for (const item of obj) {
+      const sub = estimateChunkGeneratedTokens(item);
+      outputEst += sub.outputEst;
+      thoughtEst += sub.thoughtEst;
+      if (sub.hasFinishReason) hasFinishReason = true;
+    }
+    return { totalEst: outputEst + thoughtEst, outputEst, thoughtEst, hasFinishReason };
+  }
+  const candidates = obj?.response?.candidates ?? obj?.candidates;
+  if (!Array.isArray(candidates) || !candidates.length) return zero;
+  let outText = '';
+  let thoughtText = '';
+  let hasFinishReason = false;
+  for (const cand of candidates) {
+    if (cand?.finishReason) hasFinishReason = true;
+    const parts = cand?.content?.parts;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part || typeof part !== 'object') continue;
+      let seg = '';
+      if (typeof part.text === 'string' && part.text) {
+        seg = part.text;
+      } else if (part.functionCall && typeof part.functionCall === 'object') {
+        try { seg = JSON.stringify(part.functionCall); } catch { /* ignore */ }
+      }
+      if (!seg) continue;
+      if (part.thought === true) thoughtText += seg;
+      else outText += seg;
+    }
+  }
+  const estStr = (text) => {
+    if (!text) return 0;
+    const cjk = (text.match(CJK_CHAR_RE) || []).length;
+    const other = text.length - cjk;
+    return Math.max(1, Math.round(cjk * 0.65 + other * 0.25));
+  };
+  const outputEst = estStr(outText);
+  const thoughtEst = estStr(thoughtText);
+  return {
+    totalEst: outputEst + thoughtEst,
+    outputEst,
+    thoughtEst,
+    hasFinishReason,
+  };
+}
+
+export function attachUsageTap(stream, { path = '', headers = {}, requestModel = null, onUsage, onProgress = null, onEnd = null } = {}) {
   if (!stream || typeof stream.on !== 'function' || typeof onUsage !== 'function') return;
 
   try {
@@ -425,8 +480,6 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
     else if (enc.includes('deflate')) decomp = createInflate();
     else if (enc.includes('br')) decomp = createBrotliDecompress();
 
-    if (decomp) decomp.on('error', () => { /* ignore tap decompression error */ });
-
     const decoder = new StringDecoder('utf8');
     let lineBuf = '';
     let lineOversized = false;
@@ -434,7 +487,30 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
     let jsonOversized = false;
     let bestUsage = null;
     let observedModelVersion = null;
+    let estGenTokens = 0;
+    let estOutTokens = 0;
+    let estThoughtTokens = 0;
     let finalized = false;
+
+    const emitProgress = (est, hasCandidates) => {
+      if (typeof onProgress !== 'function') return;
+      if (!hasCandidates || !est || est.totalEst <= 0) return;
+      estOutTokens += est.outputEst || 0;
+      estThoughtTokens += est.thoughtEst || 0;
+      estGenTokens += est.totalEst;
+      const reqModelStr = typeof requestModel === 'string' ? requestModel.trim() : '';
+      try {
+        onProgress({
+          model: normalizeModelId(reqModelStr || observedModelVersion || 'unknown'),
+          deltaTokens: est.totalEst,
+          deltaOutputTokens: est.outputEst || 0,
+          deltaThoughtTokens: est.thoughtEst || 0,
+          totalGenTokens: estGenTokens,
+          hasFinishReason: Boolean(est.hasFinishReason),
+          at: Date.now(),
+        });
+      } catch { /* ignore */ }
+    };
 
     const processSseLine = (rawLine, oversized) => {
       if (!rawLine) return;
@@ -446,7 +522,9 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
         payloadText = payloadText.slice(5).trim();
       }
       if (!payloadText || payloadText === '[DONE]') return;
-      if (!payloadText.includes('usageMetadata') && !payloadText.includes('modelVersion')) return;
+      const hasUsageOrModel = payloadText.includes('usageMetadata') || payloadText.includes('modelVersion');
+      const hasCandidates = Boolean(onProgress) && payloadText.includes('"candidates"');
+      if (!hasUsageOrModel && !hasCandidates) return;
 
       if (!oversized) {
         try {
@@ -454,6 +532,7 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
           const { usage, modelVersion } = extractUsageFromPayloadObject(parsed);
           if (modelVersion) observedModelVersion = modelVersion;
           if (usage) bestUsage = mergeUsageMetadata(bestUsage, usage);
+          if (hasCandidates) emitProgress(estimateChunkGeneratedTokens(parsed), true);
           return;
         } catch { /* fall through to regex extraction */ }
       }
@@ -525,10 +604,22 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
           }
         }
 
+        const reqModelStr = typeof requestModel === 'string' ? requestModel.trim() : '';
+        const resolvedModel = normalizeModelId(reqModelStr || observedModelVersion || 'unknown');
         if (bestUsage) {
-          const reqModelStr = typeof requestModel === 'string' ? requestModel.trim() : '';
-          const resolvedModel = normalizeModelId(reqModelStr || observedModelVersion || 'unknown');
           onUsage({ model: resolvedModel, usage: bestUsage });
+        }
+        if (typeof onEnd === 'function') {
+          try {
+            onEnd({
+              model: resolvedModel,
+              usage: bestUsage,
+              estGenTokens,
+              estOutTokens,
+              estThoughtTokens,
+              endedAt: Date.now(),
+            });
+          } catch { /* ignore */ }
         }
       } catch { /* never let tap errors surface */ }
     };
@@ -547,6 +638,7 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
       });
       decomp.once('end', finalize);
       decomp.once('close', finalize);
+      decomp.once('error', finalize);
 
       stream.on('data', (chunk) => {
         try {
@@ -555,6 +647,7 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
       });
       stream.once('end', endDecomp);
       stream.once('close', endDecomp);
+      stream.once('error', finalize);
     } else {
       stream.on('data', (chunk) => {
         try {
@@ -563,6 +656,7 @@ export function attachUsageTap(stream, { path = '', headers = {}, requestModel =
       });
       stream.once('end', finalize);
       stream.once('close', finalize);
+      stream.once('error', finalize);
     }
   } catch { /* never interfere with stream piping */ }
 }
@@ -816,4 +910,223 @@ export function summarizePoolTokenUsageByRange(store, { nowMs = Date.now() } = {
     out[r] = summarizePoolTokenUsage(store, { range: r, nowMs });
   }
   return out;
+}
+
+export function createTokenSpeedTracker() {
+  const WINDOW_MS = 4000;
+  const STALE_STREAM_MS = 120000;
+  const active = new Map();
+  let lastCompleted = null;
+  let seq = 0;
+  let nextId = 1;
+
+  const round1 = (n) => (Number.isFinite(n) ? Math.round(n * 10) / 10 : 0);
+
+  const pruneEntrySamples = (entry, now) => {
+    const cutoff = now - WINDOW_MS;
+    while (entry.samples.length && entry.samples[0].ts < cutoff) {
+      entry.samples.shift();
+    }
+  };
+
+  const liveStreamRate = (entry, now) => {
+    if (!entry || entry.firstTokenAt === null || entry.streamedTokens <= 0) return 0;
+    pruneEntrySamples(entry, now);
+
+    // Exclude chunk #1's pre-buffered payload (0ms decode span) from instantaneous rate
+    const postFirstTokens = Math.max(0, entry.streamedTokens - entry.firstChunkTokens);
+    const genElapsedSec = Math.max(0, (now - entry.firstTokenAt) / 1000);
+    const reqElapsedSec = Math.max(0.5, (now - entry.startedAt) / 1000);
+
+    if (entry.contentChunks < 2 || genElapsedSec < 0.5) {
+      // Only a single buffered flush so far; bound rate by actual elapsed request time
+      return entry.streamedTokens / Math.max(1.0, reqElapsedSec);
+    }
+
+    let winTokens = 0;
+    for (const s of entry.samples) winTokens += s.tokens;
+    const spanSec = Math.max(0.8, Math.min(WINDOW_MS / 1000, genElapsedSec));
+    const winRate = winTokens / spanSec;
+    const postCumRate = postFirstTokens / Math.max(0.8, genElapsedSec);
+    return entry.samples.length >= 2 ? winRate : postCumRate;
+  };
+
+  return {
+    startStream({ model = null, startedAt = Date.now() } = {}) {
+      const id = nextId++;
+      active.set(id, {
+        id,
+        model: normalizeModelId(model || 'unknown'),
+        startedAt,
+        firstTokenAt: null,
+        lastTokenAt: null,
+        contentChunks: 0,
+        firstChunkTokens: 0,
+        streamedTokens: 0,
+        streamedOutputTokens: 0,
+        streamedThoughtTokens: 0,
+        samples: [],
+        peakTokPerSec: 0,
+      });
+      return id;
+    },
+
+    recordProgress(id, {
+      model = null,
+      deltaTokens = 0,
+      deltaOutputTokens = 0,
+      deltaThoughtTokens = 0,
+      totalGenTokens = 0,
+      at = Date.now(),
+    } = {}) {
+      const entry = active.get(id);
+      if (!entry) return;
+      if (model && model !== 'unknown') {
+        entry.model = normalizeModelId(model);
+      }
+      const inc = deltaTokens > 0 ? deltaTokens : Math.max(0, (totalGenTokens || 0) - entry.streamedTokens);
+      if (inc <= 0) return;
+
+      entry.streamedTokens = Math.max(entry.streamedTokens + inc, totalGenTokens || 0);
+      entry.streamedOutputTokens += Math.max(0, deltaOutputTokens || 0);
+      entry.streamedThoughtTokens += Math.max(0, deltaThoughtTokens || 0);
+      entry.lastTokenAt = at;
+
+      if (entry.firstTokenAt === null) {
+        entry.firstTokenAt = at;
+        entry.contentChunks = 1;
+        entry.firstChunkTokens = inc;
+        return;
+      }
+
+      entry.contentChunks += 1;
+      entry.samples.push({ ts: at, tokens: inc });
+      pruneEntrySamples(entry, at);
+
+      if (entry.contentChunks >= 4 && at - entry.firstTokenAt >= 1200) {
+        const curRate = liveStreamRate(entry, at);
+        entry.peakTokPerSec = Math.max(entry.peakTokPerSec, curRate);
+      }
+    },
+
+    endStream(id, {
+      model = null,
+      usage = null,
+      estGenTokens = 0,
+      estOutTokens = 0,
+      estThoughtTokens = 0,
+      endedAt = Date.now(),
+    } = {}) {
+      const entry = active.get(id);
+      active.delete(id);
+      const exactOut = toNonNegInt(usage?.outputTokens);
+      const exactThk = toNonNegInt(usage?.thoughtTokens);
+      const exactGen = exactOut + exactThk;
+      const streamedTotal = Math.max(entry?.streamedTokens || 0, toNonNegInt(estGenTokens));
+      const streamedOut = Math.max(entry?.streamedOutputTokens || 0, toNonNegInt(estOutTokens));
+      const finalTokens = exactGen > 0 ? exactGen : streamedTotal;
+      if (!entry || finalTokens <= 0) return;
+
+      const totalMs = Math.max(200, endedAt - entry.startedAt);
+      const streamSpanMs = entry.firstTokenAt ? Math.max(0, endedAt - entry.firstTokenAt) : 0;
+      const firstChunkHeavy = entry.firstChunkTokens > streamedTotal * 0.6;
+      const isMultiChunkDecode = entry.contentChunks >= 3 && streamSpanMs >= 600 && !firstChunkHeavy;
+
+      // Measure tokens over the actual time span those tokens took to produce:
+      // - If most generated tokens streamed smoothly across >= 3 chunks / >= 600ms, use decode span.
+      // - Otherwise (e.g., silent server-side thinking computed during TTFT wait or buffered bursts),
+      //   dividing silent thinking tokens by a sub-second tail burst produces fake multi-k tok/s spikes,
+      //   so anchor duration to total server generation time [startedAt .. endedAt].
+      let genMs = totalMs;
+      if (isMultiChunkDecode && streamedTotal >= finalTokens * 0.55) {
+        genMs = streamSpanMs;
+      }
+
+      let decodeTokPerSec = null;
+      if (isMultiChunkDecode && exactOut >= 20 && streamedOut >= exactOut * 0.45) {
+        decodeTokPerSec = round1(exactOut / (streamSpanMs / 1000));
+      }
+
+      const ttftMs = entry.firstTokenAt ? Math.max(0, Math.round(entry.firstTokenAt - entry.startedAt)) : null;
+      const tokPerSec = round1(finalTokens / (genMs / 1000));
+      const peakTokPerSec = round1(Math.max(entry.peakTokPerSec || 0, tokPerSec));
+
+      lastCompleted = {
+        tokPerSec,
+        decodeTokPerSec,
+        peakTokPerSec,
+        tokens: finalTokens,
+        outputTokens: exactOut,
+        thoughtTokens: exactThk,
+        durationMs: Math.round(genMs),
+        totalMs: Math.round(totalMs),
+        ttftMs,
+        model: normalizeModelId(model || entry.model || 'unknown'),
+        at: new Date(endedAt).toISOString(),
+      };
+      seq++;
+    },
+
+    reset() {
+      lastCompleted = null;
+      seq++;
+    },
+
+    getSnapshot(now = Date.now()) {
+      for (const [id, entry] of active.entries()) {
+        if (now - (entry.lastTokenAt || entry.startedAt) > STALE_STREAM_MS) {
+          active.delete(id);
+        }
+      }
+
+      if (active.size > 0) {
+        let latest = null;
+        let aggRate = 0;
+        let generatingCount = 0;
+        for (const entry of active.values()) {
+          if (!latest || entry.startedAt >= latest.startedAt) latest = entry;
+          if (entry.firstTokenAt !== null) {
+            generatingCount++;
+            aggRate += liveStreamRate(entry, now);
+          }
+        }
+        if (generatingCount > 0) {
+          return {
+            live: true,
+            phase: 'generating',
+            activeStreams: active.size,
+            tokPerSec: round1(aggRate),
+            model: latest.model,
+            ttftMs: latest.firstTokenAt !== null ? Math.max(0, Math.round(latest.firstTokenAt - latest.startedAt)) : null,
+            seq,
+            last: lastCompleted,
+            updatedAt: new Date(now).toISOString(),
+          };
+        }
+        return {
+          live: true,
+          phase: 'prefill',
+          activeStreams: active.size,
+          tokPerSec: 0,
+          model: latest.model,
+          ttftMs: Math.max(0, Math.round(now - latest.startedAt)),
+          seq,
+          last: lastCompleted,
+          updatedAt: new Date(now).toISOString(),
+        };
+      }
+
+      return {
+        live: false,
+        phase: 'idle',
+        activeStreams: 0,
+        tokPerSec: lastCompleted?.tokPerSec ?? 0,
+        model: lastCompleted?.model ?? null,
+        ttftMs: lastCompleted?.ttftMs ?? null,
+        seq,
+        last: lastCompleted,
+        updatedAt: new Date(now).toISOString(),
+      };
+    },
+  };
 }

@@ -138,7 +138,20 @@
           <div class="adv-autopatch-row">
             <span id="autopatch-status-text" class="adv-autopatch-status">检查客户端状态中…</span>
             <button id="autopatch-check-btn" class="mini" type="button">检查/补丁</button>
+            <button id="autopatch-restore-btn" class="mini hidden" type="button">还原官方原版</button>
           </div>
+        </div>
+        <div class="adv-gemini-key">
+          <div class="adv-gemini-key-head">
+            <span>Google AI Studio API Key（MathModel 合规直连）</span>
+            <a class="tos-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">获取 Key</a>
+          </div>
+          <div class="adv-gemini-key-row">
+            <input id="gemini-api-key" type="password" placeholder="AIza...（不经过 Antigravity OAuth）" spellcheck="false" autocomplete="off" aria-label="Gemini API Key">
+            <button id="save-gemini-key" class="mini mini-accent" type="button">保存</button>
+            <button id="clear-gemini-key" class="mini danger hidden" type="button">清除</button>
+          </div>
+          <span id="gemini-key-status" class="adv-autopatch-status">未配置</span>
         </div>
       </details>
     </section>
@@ -332,18 +345,24 @@
             aria-controls="token-range-detail-wrap"
             title="点击展开或收起各模型 Token 用量明细"
           >
-            <div class="token-rc__metric">
+            <div class="token-rc__top-row">
               <span id="token-range-total" class="token-range-total">0 tok</span>
-              <span id="token-range-sub" class="token-range-sub">永久内暂无模型调用记录</span>
-            </div>
-            <span class="token-rc__toggle-right">
-              <span id="token-range-expand-hint" class="token-rc__hint">明细</span>
-              <span class="reflective-card__tile token-rc__emblem" aria-hidden="true">
-                <svg class="token-rc__chev" viewBox="0 0 16 16" width="14" height="14">
-                  <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
+              <span class="token-rc__right-group">
+                <span id="token-speed-pill" class="token-speed-pill is-idle" title="实时 Token 生成速度">
+                  <span class="token-speed-dot" aria-hidden="true"></span>
+                  <span id="token-speed-text">0 tok/s</span>
+                </span>
+                <span class="token-rc__toggle-right">
+                  <span id="token-range-expand-hint" class="token-rc__hint">明细</span>
+                  <span class="reflective-card__tile token-rc__emblem" aria-hidden="true">
+                    <svg class="token-rc__chev" viewBox="0 0 16 16" width="14" height="14">
+                      <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                </span>
               </span>
-            </span>
+            </div>
+            <span id="token-range-sub" class="token-range-sub">永久内暂无模型调用记录</span>
           </button>
 
           <div class="token-range-tabs token-rc__tabs" role="tablist" aria-label="Token 统计时间范围">

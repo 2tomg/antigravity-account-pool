@@ -115,7 +115,7 @@ if (Test-Path $hooksPath) {
 
 Write-Head "Files"
 
-$items = @('plugin.json', 'hooks.json', 'hooks', 'sidecars', 'README.md', 'launch.ps1', 'launch.bat', 'deploy-ssh.ps1')
+$items = @('plugin.json', 'hooks.json', 'hooks', 'sidecars', 'mathmodel', 'README.md', 'launch.ps1', 'launch.bat', 'deploy-ssh.ps1', 'install-mathmodel.ps1')
 
 if ($DryRun) {
     foreach ($i in $items) {
@@ -165,6 +165,41 @@ if ($DryRun) {
     }
 }
 
+if (-not $DryRun) {
+    $cfgFile = Join-Path $ConfigDir 'config.json'
+    $cfgScript = @'
+const fs = require('fs');
+const p = process.argv[1];
+let cfg = {};
+if (fs.existsSync(p)) {
+  try { cfg = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { process.exit(0); }
+}
+if (!cfg || typeof cfg !== 'object') cfg = {};
+if (!cfg.plugins || typeof cfg.plugins !== 'object' || Array.isArray(cfg.plugins)) cfg.plugins = {};
+const cur = cfg.plugins['antigravity-account-pool'];
+if (!cur || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, 'enabled')) {
+  cfg.plugins['antigravity-account-pool'] = { ...(cur && typeof cur === 'object' ? cur : {}), enabled: true };
+  const tmp = p + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, p);
+  console.log('enabled');
+} else {
+  console.log('ok');
+}
+'@
+    $cfgB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($cfgScript))
+    try {
+        $cfgRes = & $nodeExe -e "eval(Buffer.from('$cfgB64','base64').toString())" $cfgFile 2>&1
+        if ("$cfgRes" -match 'enabled') {
+            Write-Step "enabled $PluginId in $cfgFile"
+        }
+    } catch {
+        Write-Step "config.json update skipped: $($_.Exception.Message)"
+    }
+} else {
+    Write-Step "DRY RUN: would ensure $PluginId enabled in $ConfigDir\config.json"
+}
+
 # ------------------------------------------------------------- data dir
 
 Write-Head "Account pool data"
@@ -207,10 +242,10 @@ Write-Host "     customization://$PluginId"
 Write-Host "  3. Open the panel:"
 Write-Host "     sidecar://$PluginId/pool/"
 Write-Host ""
-Write-Host "For HOT switching (no restart, no interrupted conversation):" -ForegroundColor Green
+Write-Host "For compliant network proxy routing (:24088 -> Mihomo):" -ForegroundColor Green
 Write-Host "  Close Antigravity, then start it through the launcher:"
 Write-Host "     powershell -ExecutionPolicy Bypass -File `"$Target\launch.ps1`""
-Write-Host "  The panel header shows 热切换 when the relay is in use."
+Write-Host "  (Use -RestoreOfficial once if upgrading from an older patched build.)"
 Write-Host ""
 Write-Host "Logs:    $DataDir\logs\sidecar.log"
 Write-Host "Pool:    $DataDir\pool.json"

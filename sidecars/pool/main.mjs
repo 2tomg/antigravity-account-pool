@@ -12,26 +12,67 @@ import {
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, hostname } from 'node:os';
-import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 
-import { SidecarApp, Response } from 'sidecar_sdk';
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = dirname(dirname(__dirname));
+const UI_DIR = join(__dirname, 'ui');
+const UI_FONTS_DIR = join(UI_DIR, 'fonts');
+
+const IS_STANDALONE = process.argv.includes('--standalone') || process.env.ANTIGRAVITY_POOL_STANDALONE === '1';
+function cliArgValue(name, fallback = null) {
+  const idx = process.argv.indexOf(`--${name}`);
+  return idx >= 0 && process.argv[idx + 1] ? process.argv[idx + 1] : fallback;
+}
+const STANDALONE_PORT = Number(cliArgValue('port', process.env.ANTIGRAVITY_POOL_UI_PORT || '18091'));
+const HOST_APP = String(cliArgValue('host-app', IS_STANDALONE ? 'mathmodel' : 'antigravity'));
+const STANDALONE_BUILD_ID = (() => {
+  try {
+    const h = createHash('sha256');
+    for (const rel of ['main.mjs', 'lib/standalone-app.mjs', 'lib/token-usage.mjs', 'lib/pool.mjs', 'lib/health.mjs', 'lib/switch.mjs', 'lib/proxy-manager.mjs', 'lib/agy-cli.mjs', 'ui/app.js']) {
+      const p = join(__dirname, rel);
+      if (!existsSync(p)) continue;
+      h.update(rel);
+      h.update(readFileSync(p));
+    }
+    return h.digest('hex').slice(0, 16);
+  } catch {
+    return 'standalone-ui-v2';
+  }
+})();
+
+let SidecarApp;
+let Response;
+if (!IS_STANDALONE) {
+  try {
+    ({ SidecarApp, Response } = await import('sidecar_sdk'));
+  } catch {
+    ({ StandaloneSidecarApp: SidecarApp, StandaloneResponse: Response } = await import('./lib/standalone-app.mjs'));
+  }
+} else {
+  ({ StandaloneSidecarApp: SidecarApp, StandaloneResponse: Response } = await import('./lib/standalone-app.mjs'));
+}
+import { writeStandaloneMarker } from './lib/standalone-app.mjs';
 
 import {
   loadPool, savePool, publicAccount, refreshAllQuotas, rankCandidates,
-  DATA_DIR, LOG_DIR,
+  DATA_DIR, LOG_DIR, POOL_FILE,
   refreshAccessToken, fetchUserInfo, fetchProjectId, fetchModelCatalog,
-  accountIdFor, encodeTokenAsync, warmTokenCache, extractTokenMeta,
+  accountIdFor, encodeTokenAsync, decodeTokenAsync, warmTokenCache, extractTokenMeta,
   getDpapiCacheStats, describeModelLimit, pruneConversationBindings,
   isRecoveryProbeDue, computeNextRecoveryProbeAt,
+  OFFICIAL_TERMS_URL, OFFICIAL_APPEAL_URL,
+  isValidGeminiApiKey, maskGeminiApiKey, sanitizePoolSettings,
 } from './lib/pool.mjs';
+import { readCredential } from './lib/cred.mjs';
 import {
   parseManualInput, buildSanitizedExport,
 } from './lib/importers.mjs';
 import { getLiveEndpoint, getUserStatus, getQuotaSummary, getModelQuotas, geminiHeadroom } from './lib/ls.mjs';
 import { switchAccount, detectActiveAccount, describeBackend } from './lib/switch.mjs';
 import {
-  loadHistory, saveHistory, recordSamples, accountTrend, purgeAccountHistory,
+  loadHistory, saveHistory, recordSamples, accountTrend, purgeAccountHistory, HISTORY_FILE,
 } from './lib/history.mjs';
 import {
   startFlow, getFlow, listFlows, cancelFlow, forgetFlow, openInBrowser,
@@ -39,9 +80,9 @@ import {
 import { accountHealth, recordAvailability, availabilityFor } from './lib/health.mjs';
 import {
   startRelay, relayStatus, relaySetActive, relayBindConversation, relayUnbanAccounts,
-  relayResetTokenUsage,
+  relayResetTokenUsage, relayTokenSpeed,
   connectRemoteRelay, remoteSetActive, remoteSyncPool, remoteBindConversation,
-  remoteResetTokenUsage,
+  remoteResetTokenUsage, remoteTokenSpeed,
   RELAY_BUILD_ID,
 } from './relay.mjs';
 import {
@@ -56,20 +97,36 @@ import {
   publicProxyNode, publicProxySubscription, getAccountProxySetting,
   resolveEffectiveProxyNode, resolveEffectiveAppProxyNode, upsertImportedProxies, updateProxyNode,
   installMihomoCore, syncProxyCore, getProxyCoreStatus, readProxyRuntime,
-  resolveAccountProxyUrl, resolveAppProxyUrl, testProxyNode,
+  resolveAccountProxyUrl, resolveAppProxyUrl, testProxyNode, proxiesFileFor,
 } from './lib/proxy-manager.mjs';
 import {
   getPatchStatus, applyAllPatches, ensureAutoUpdateEnabled,
+  restoreOfficialBinaries, detectChainedLocalProxy,
   loadAutopatchState, saveAutopatchState,
   resolveStandaloneNodeExe, cleanChildEnv,
 } from './lib/autopatch.mjs';
+import { getAgyCliInfo } from './lib/agy-cli.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = dirname(dirname(__dirname));
-const UI_DIR = join(__dirname, 'ui');
-const UI_FONTS_DIR = join(UI_DIR, 'fonts');
 const uiAssetCache = new Map(); // filename -> { mtimeMs, text }
 const fontAssetCache = new Map(); // filename -> { mtimeMs, buf }
+
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+  'Pragma': 'no-cache',
+};
+
+function computeUiAssetVersion() {
+  try {
+    const h = createHash('sha1');
+    for (const f of ['index.html', 'app.js', 'style.css']) {
+      const st = statSync(join(UI_DIR, f), { throwIfNoEntry: false });
+      if (st) h.update(`${f}:${st.mtimeMs}:${st.size};`);
+    }
+    return h.digest('hex').slice(0, 12);
+  } catch {
+    return 'v1';
+  }
+}
 
 function readUiAsset(filename) {
   const p = join(UI_DIR, filename);
@@ -162,30 +219,94 @@ const state = {
   trash: new Map(), // undoToken -> { account, deletedAt, timer }
   liveCache: { data: null, at: 0 },
   backendCache: { data: null, at: 0 },
+  agyCliCache: { data: null, at: 0 },
   convCache: { data: [], at: 0 },
   relayHealthCache: { data: null, at: 0 },
   proxyStore: null,
   proxyCoreCache: { data: null, at: 0 },
   tokenUsage: null,
-  tokenUsageMtime: 0,
+  poolSig: null,
+  proxyStoreSig: null,
+  historySig: null,
+  tokenUsageSig: null,
   startedAt: new Date().toISOString(),
   relay: null,
   sidecarPort: null,
   pendingManualRefresh: null,
 };
 
+function fileSig(filePath) {
+  try {
+    const st = statSync(filePath, { throwIfNoEntry: false });
+    return st ? `${st.mtimeMs}:${st.size}` : '0:0';
+  } catch {
+    return '0:0';
+  }
+}
+
 function reloadTokenUsageIfChanged({ bump = false } = {}) {
   const prevLoaded = Boolean(state.tokenUsage);
   const file = tokenUsageFileFor(DATA_DIR);
-  const st = statSync(file, { throwIfNoEntry: false });
-  const m = st ? st.mtimeMs : 0;
-  if (!state.tokenUsage || m !== state.tokenUsageMtime) {
-    state.tokenUsageMtime = m;
+  const sig = fileSig(file);
+  if (!state.tokenUsage || sig !== state.tokenUsageSig) {
     state.tokenUsage = loadTokenUsage(DATA_DIR);
+    state.tokenUsageSig = fileSig(file);
     if (bump && prevLoaded) bumpRev();
     return true;
   }
   return false;
+}
+
+function reloadSharedStoresIfChanged({ bump = false } = {}) {
+  const hadLoaded = Boolean(state.pool && state.proxyStore && state.history && state.tokenUsage);
+  let changed = false;
+
+  const pSig = fileSig(POOL_FILE);
+  if (!state.pool || pSig !== state.poolSig) {
+    state.pool = loadPool();
+    state.poolSig = fileSig(POOL_FILE);
+    warmTokenCache(state.pool.accounts).catch(() => {});
+    changed = true;
+  }
+
+  const pxFile = proxiesFileFor(DATA_DIR);
+  const pxSig = fileSig(pxFile);
+  if (!state.proxyStore || pxSig !== state.proxyStoreSig) {
+    state.proxyStore = loadProxyStore();
+    state.proxyStoreSig = fileSig(pxFile);
+    changed = true;
+  }
+
+  const hSig = fileSig(HISTORY_FILE);
+  if (!state.history || hSig !== state.historySig) {
+    state.history = loadHistory();
+    state.historySig = fileSig(HISTORY_FILE);
+    changed = true;
+  }
+
+  if (reloadTokenUsageIfChanged({ bump: false })) {
+    changed = true;
+  }
+
+  if (changed && bump && hadLoaded) {
+    bumpRev();
+  }
+  return changed;
+}
+
+function persistPool() {
+  savePool(state.pool);
+  state.poolSig = fileSig(POOL_FILE);
+}
+
+function persistProxyStore() {
+  saveProxyStore(state.proxyStore);
+  state.proxyStoreSig = fileSig(proxiesFileFor(DATA_DIR));
+}
+
+function persistHistory() {
+  saveHistory(state.history);
+  state.historySig = fileSig(HISTORY_FILE);
 }
 
 function detectEnv() {
@@ -220,51 +341,111 @@ function pushEvent(kind, detail) {
   log(`event ${kind}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
 }
 
+function isCompliantMode() {
+  return state.pool?.settings?.complianceMode === 'compliant';
+}
+
+let legacyCloudCodeCache = { val: false, at: 0 };
+function getCachedLegacyCloudCodeActive() {
+  const now = Date.now();
+  if (now - legacyCloudCodeCache.at > 5000) {
+    legacyCloudCodeCache = { val: isRelayActive(), at: now };
+  }
+  return legacyCloudCodeCache.val;
+}
+
+async function persistRefreshedToken(acct, token) {
+  if (!acct || !token) return false;
+  try {
+    acct.tokenCipher = await encodeTokenAsync(token);
+  } catch (e) {
+    log(`persistRefreshedToken encrypt skipped (${acct.email}): ${e?.message || e}`);
+  }
+  acct.tokenMeta = extractTokenMeta(token);
+  return true;
+}
+
+async function syncLiveCredentialExpiry() {
+  try {
+    const rec = readCredential();
+    const mail = rec?.blob?.id_token_email;
+    const tok = rec?.blob?.token;
+    if (!mail || !tok?.access_token || !tok?.expiry) return false;
+    const credExpMs = Date.parse(tok.expiry);
+    if (!Number.isFinite(credExpMs)) return false;
+    const credExpSec = Math.floor(credExpMs / 1000);
+    const match = (state.pool?.accounts || []).find(
+      (a) => String(a.email || '').toLowerCase() === String(mail).toLowerCase()
+    );
+    if (!match) return false;
+    const curExpSec = Number(match.tokenMeta?.expiryTimestamp || 0);
+    if (credExpSec <= curExpSec + 60) return false;
+
+    const existing = await decodeTokenAsync(match);
+    if (!existing) return false;
+    const merged = {
+      ...existing,
+      access_token: tok.access_token,
+      ...(tok.refresh_token ? { refresh_token: tok.refresh_token } : {}),
+      ...(tok.token_type ? { token_type: tok.token_type } : {}),
+      expires_in: Number(tok.expires_in || Math.max(60, credExpSec - Math.floor(Date.now() / 1000))),
+      expiry_timestamp: credExpSec,
+    };
+    await persistRefreshedToken(match, merged);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------- active account
 
 async function currentActive() {
-  const relayLive = Boolean(state.relay && !state.relay.error
-    && (state.relay.remote || relayStatus().listening));
+  if (!isCompliantMode()) {
+    const relayLive = Boolean(state.relay && !state.relay.error
+      && (state.relay.remote || relayStatus().listening));
 
-  if (relayLive) {
-    let relayEmail = null;
-    let relayId = null;
+    if (relayLive) {
+      let relayEmail = null;
+      let relayId = null;
 
-    if (state.relay.remote) {
-      const remote = await connectRemoteRelay(state.relay.url);
-      relayEmail = remote?.active ?? null;
-      relayId = remote?.activeId ?? null;
-    }
-    if (!relayEmail) {
-      const st = relayStatus();
-      relayEmail = st.activeEmail ?? null;
-    }
-
-    if (!relayEmail && state.pool.activeId) {
-      const a = state.pool.accounts.find((x) => x.id === state.pool.activeId);
-      relayEmail = a?.email ?? null;
-      relayId = a?.id ?? null;
-    }
-
-    if (relayEmail) {
-      const match = state.pool.accounts.find(
-        (a) => a.email.toLowerCase() === String(relayEmail).toLowerCase());
-      const id = relayId || match?.id || null;
-      if (id && state.pool.activeId !== id) {
-        state.pool.activeId = id;
-        savePool(state.pool);
+      if (state.relay.remote) {
+        const remote = await connectRemoteRelay(state.relay.url);
+        relayEmail = remote?.active ?? null;
+        relayId = remote?.activeId ?? null;
       }
-      return { email: relayEmail, source: 'relay', inPool: Boolean(match), id: match?.id ?? id };
+      if (!relayEmail) {
+        const st = relayStatus();
+        relayEmail = st.activeEmail ?? null;
+      }
+
+      if (!relayEmail && state.pool.activeId) {
+        const a = state.pool.accounts.find((x) => x.id === state.pool.activeId);
+        relayEmail = a?.email ?? null;
+        relayId = a?.id ?? null;
+      }
+
+      if (relayEmail) {
+        const match = state.pool.accounts.find(
+          (a) => a.email.toLowerCase() === String(relayEmail).toLowerCase());
+        const id = relayId || match?.id || null;
+        if (id && state.pool.activeId !== id) {
+          state.pool.activeId = id;
+          persistPool();
+        }
+        return { email: relayEmail, source: 'relay', inPool: Boolean(match), id: match?.id ?? id };
+      }
     }
   }
 
-  const live = await detectActiveAccount();
+  const preferCred = IS_STANDALONE || HOST_APP === 'mathmodel';
+  const live = await detectActiveAccount({ preferCredential: preferCred });
   if (live.ok && live.email) {
     const match = state.pool.accounts.find(
       (a) => a.email.toLowerCase() === String(live.email).toLowerCase());
     if (match && state.pool.activeId !== match.id) {
       state.pool.activeId = match.id;
-      savePool(state.pool);
+      persistPool();
     }
     return { email: live.email, source: live.source, inPool: Boolean(match), id: match?.id ?? null };
   }
@@ -273,15 +454,72 @@ async function currentActive() {
 
 // --------------------------------------------------------------- polling
 
+async function syncLocalLiveAccountQuota({ force = false } = {}) {
+  const live = await liveQuota({ force });
+  if (live?.email) {
+    const match = state.pool.accounts.find(
+      (a) => a.email.toLowerCase() === String(live.email).toLowerCase()
+    );
+    if (match) {
+      const h = live.headroom || {};
+      match.quota = {
+        ...(match.quota || {}),
+        fetchedAt: new Date().toISOString(),
+        buckets: live.buckets || [],
+        headroom: h.headroom ?? null,
+        headroomPct: h.headroomPct ?? null,
+        binding: h.binding ?? null,
+        fiveHourPct: h.fiveHour !== null && h.fiveHour !== undefined ? Math.round(h.fiveHour * 100) : null,
+        weeklyPct: h.weekly !== null && h.weekly !== undefined ? Math.round(h.weekly * 100) : null,
+        error: null,
+        network: false,
+        forbidden: false,
+      };
+      const planStr = String(live.teamsTier || live.plan || '').toUpperCase();
+      if (planStr && !match.tier) {
+        if (planStr.includes('ULTRA')) match.tier = 'ULTRA';
+        else if (planStr.includes('PRO')) match.tier = 'PRO';
+      }
+      if (!(IS_STANDALONE || HOST_APP === 'mathmodel')) {
+        state.pool.activeId = match.id;
+      }
+      await syncLiveCredentialExpiry().catch(() => {});
+      try {
+        recordSamples(state.pool, state.history, { force });
+        const accH = accountHealth(match, { lowPct: state.pool.settings.lowPct ?? 25 });
+        recordAvailability(state.history, match.id, accH);
+        persistHistory();
+      } catch (e) {
+        log(`local history record failed: ${e?.message || e}`);
+      }
+      persistPool();
+    }
+  }
+  state.lastPollAt = new Date().toISOString();
+  state.lastPollError = null;
+  bumpRev();
+  return {
+    ok: true,
+    mode: 'compliant-local',
+    email: live?.email ?? null,
+    headroomPct: live?.headroom?.headroomPct ?? null,
+    results: [],
+  };
+}
+
 async function poll({ force = false, forceCatalog = false, accountIds = null } = {}) {
   const isTargeted = Array.isArray(accountIds) && accountIds.length > 0;
   if (state.polling && !isTargeted) {
     return { skipped: 'already polling', pollProgress: state.pollProgress };
   }
+  reloadSharedStoresIfChanged();
 
+  const useLocalOnly = state.pool?.settings?.localQuotaOnly === true;
   if (!isTargeted) {
     state.polling = true;
-    const enabledCount = state.pool.accounts.filter((a) => !a.disabled || isRecoveryProbeDue(a, { force })).length;
+    const enabledCount = useLocalOnly
+      ? 1
+      : state.pool.accounts.filter((a) => !a.disabled || isRecoveryProbeDue(a, { force })).length;
     state.pollProgress = {
       running: true,
       completed: 0,
@@ -294,6 +532,15 @@ async function poll({ force = false, forceCatalog = false, accountIds = null } =
   }
 
   try {
+    if (useLocalOnly) {
+      const localRes = await syncLocalLiveAccountQuota({ force });
+      if (!isTargeted) state.pollProgress.completed = state.pollProgress.total;
+      if (state.relay?.url && !isTargeted) ensureRelayAlive().catch(() => {});
+      return localRes;
+    }
+
+    await syncLiveCredentialExpiry().catch(() => {});
+
     const res = await refreshAllQuotas(state.pool, {
       force,
       forceCatalog,
@@ -323,7 +570,7 @@ async function poll({ force = false, forceCatalog = false, accountIds = null } =
     }
     state.lastPollAt = new Date().toISOString();
     state.lastPollError = null;
-    savePool(state.pool);
+    persistPool();
     bumpRev();
 
     if (state.relay?.remote) relaySyncIfRemote({ unbanIds: recoveredIds }).catch(() => {});
@@ -332,7 +579,7 @@ async function poll({ force = false, forceCatalog = false, accountIds = null } =
     try {
       const n = recordSamples(state.pool, state.history, { force });
       if (n) {
-        saveHistory(state.history);
+        persistHistory();
         log(`recorded ${n} quota sample(s)`);
       }
     } catch (e) {
@@ -346,7 +593,7 @@ async function poll({ force = false, forceCatalog = false, accountIds = null } =
         recordAvailability(state.history, acct.id, h);
         touched++;
       }
-      if (touched) saveHistory(state.history);
+      if (touched) persistHistory();
     } catch (e) {
       log(`availability record failed: ${e.message}`);
     }
@@ -435,6 +682,28 @@ async function fetchRelaySnapshot({ force = false } = {}) {
   return local.listening ? local : null;
 }
 
+async function fetchTokenSpeedSnapshot() {
+  if (state.relay?.remote && state.relay?.url) {
+    const remote = await remoteTokenSpeed(state.relay.url);
+    if (remote && remote.ok !== false) return { ok: true, ...remote };
+  }
+  if (relayStatus().listening) {
+    return { ok: true, ...relayTokenSpeed() };
+  }
+  return {
+    ok: true,
+    live: false,
+    phase: 'idle',
+    activeStreams: 0,
+    tokPerSec: 0,
+    model: null,
+    ttftMs: null,
+    seq: 0,
+    last: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 let convInFlight = null;
 async function collectConversations({ force = false } = {}) {
   const now = Date.now();
@@ -481,11 +750,15 @@ async function collectConversations({ force = false } = {}) {
           existing.lastModified = new Date(c.lastSeen).toISOString();
         }
       } else {
-        const isFp = String(c.key).startsWith('fp:');
+        const kStr = String(c.key);
+        const isFp = kStr.startsWith('fp:');
+        const isMm = kStr.startsWith('mm:');
         byId.set(c.key, {
           id: c.key,
-          shortId: isFp ? c.key.slice(3, 9) : String(c.key).slice(0, 8),
-          title: isFp ? `实时对话流 · #${c.key.slice(3, 9)}` : `对话 ${String(c.key).slice(0, 8)}`,
+          shortId: isMm ? kStr.slice(3, 9) : (isFp ? kStr.slice(3, 9) : kStr.slice(0, 8)),
+          title: isMm
+            ? `MathModel · #${kStr.slice(3, 9)}`
+            : (isFp ? `实时对话流 · #${kStr.slice(3, 9)}` : `对话 ${kStr.slice(0, 8)}`),
           status: 'ACTIVE',
           busy: Boolean(c.lastSeen && Date.now() - c.lastSeen < 120000),
           lastModified: c.lastSeen ? new Date(c.lastSeen).toISOString() : null,
@@ -577,18 +850,30 @@ function buildAppProxyPayload(relayInfo = null) {
   };
 }
 
+function getCachedAgyCliInfo({ checkProxy = false, force = false } = {}) {
+  const now = Date.now();
+  if (force || !state.agyCliCache.data || now - state.agyCliCache.at > 15000) {
+    return getAgyCliInfo({ checkProxy }).then((data) => {
+      state.agyCliCache = { data, at: Date.now() };
+      return data;
+    });
+  }
+  return Promise.resolve(state.agyCliCache.data);
+}
+
 export async function buildStatePayload({ slim = false } = {}) {
-  const [active, live, relaySnap, conversations, proxyCore] = await Promise.all([
+  const [active, live, relaySnap, conversations, proxyCore, agyCli] = await Promise.all([
     currentActive(),
     slim ? Promise.resolve(state.liveCache.data) : liveQuota(),
     slim ? Promise.resolve(state.relay?.remote ? state.relayHealthCache.data : (relayStatus().listening ? relayStatus() : null)) : fetchRelaySnapshot(),
     slim ? Promise.resolve(state.convCache.data || []) : collectConversations(),
     getCachedProxyCoreStatus({ force: !slim }),
+    getCachedAgyCliInfo({ checkProxy: !slim }),
   ]);
 
   if (!state.proxyStore) state.proxyStore = loadProxyStore();
   const proxyRuntime = readProxyRuntime();
-  reloadTokenUsageIfChanged();
+  reloadSharedStoresIfChanged();
 
   const nowMs = Date.now();
   const activeRange = normalizeTokenRange(state.pool.settings?.tokenRange);
@@ -601,11 +886,24 @@ export async function buildStatePayload({ slim = false } = {}) {
   return {
     ok: true,
     rev: state.rev,
+    uiVersion: computeUiAssetVersion(),
     now: new Date(nowMs).toISOString(),
     env: detectEnv(),
+    hostApp: HOST_APP,
+    standalone: IS_STANDALONE,
+    gatewayUrl: state.relay?.url ?? `http://127.0.0.1:${process.env.ANTIGRAVITY_POOL_RELAY_PORT || 18090}`,
     active,
     live,
-    settings: state.pool.settings,
+    settings: sanitizePoolSettings(state.pool.settings),
+    compliance: {
+      mode: isCompliantMode() ? 'compliant' : 'legacy',
+      termsUrl: OFFICIAL_TERMS_URL,
+      appealUrl: OFFICIAL_APPEAL_URL,
+      geminiApiKeyConfigured: isValidGeminiApiKey(state.pool.settings?.geminiApiKey),
+      geminiApiKeyMasked: maskGeminiApiKey(state.pool.settings?.geminiApiKey),
+      legacyCloudCodeActive: getCachedLegacyCloudCodeActive(),
+      agyCli,
+    },
     conversationBindings: state.pool.conversationBindings || {},
     conversations,
     inFlightByAccount: relaySnap?.inFlightByAccount || {},
@@ -622,6 +920,7 @@ export async function buildStatePayload({ slim = false } = {}) {
     patchStatus: safeGetPatchStatus(),
     tokenUsage: tokenUsageByRange[activeRange],
     tokenUsageByRange,
+    tokenSpeed: relaySnap?.tokenSpeed ?? (relayStatus().listening ? relayTokenSpeed() : null),
     accounts: state.pool.accounts.map((a) => {
       const pub = publicAccount(a, state.pool.activeId);
       const trend = accountTrend(a.id, state.history, thresholdPct);
@@ -660,16 +959,18 @@ export async function buildStatePayload({ slim = false } = {}) {
 
 const AUTO_SWITCH_COOLDOWN_MS_DEFAULT = 120000;
 
-async function maybeAutoSwitch(reason = 'poll', { cascadeId = null, resumeMessage = null } = {}) {
+async function maybeAutoSwitch(reason = 'poll', { cascadeId = null, resumeMessage = null, force = false, forceExhausted = false, skipCooldown = false } = {}) {
   const s = state.pool.settings;
-  if (!s.autoSwitch) return { action: 'none', why: 'autoSwitch disabled' };
+  if (!s.autoSwitch && !force) return { action: 'none', why: 'autoSwitch disabled' };
 
   const rawCooldown = Number(s.cooldownSec);
   const cooldownMs = Number.isFinite(rawCooldown) && rawCooldown >= 0
     ? rawCooldown * 1000
     : AUTO_SWITCH_COOLDOWN_MS_DEFAULT;
-  if (Date.now() - state.lastSwitchAt < cooldownMs) {
-    return { action: 'none', why: `cooldown (${Math.round((Date.now() - state.lastSwitchAt) / 1000)}s)` };
+  const lastSwitchMs = Math.max(state.lastSwitchAt || 0, Number(state.pool.lastSwitchAt || 0));
+  const elapsedMs = Date.now() - lastSwitchMs;
+  if (!force && !skipCooldown && lastSwitchMs > 0 && elapsedMs < cooldownMs) {
+    return { action: 'none', why: `cooldown (${Math.round(elapsedMs / 1000)}s)` };
   }
 
   const active = await currentActive();
@@ -679,9 +980,11 @@ async function maybeAutoSwitch(reason = 'poll', { cascadeId = null, resumeMessag
   const threshold = s.thresholdPct ?? 8;
 
   let headroomPct = activeAcct?.quota?.headroomPct ?? null;
-  const live = active.source !== 'relay' ? await liveQuota({ force: true }) : null;
+  const isMathModelHost = IS_STANDALONE || HOST_APP === 'mathmodel';
+  const live = (!isMathModelHost && active.source !== 'relay') ? await liveQuota({ force: true }) : null;
   if (
-    active.source !== 'relay'
+    !isMathModelHost
+    && active.source !== 'relay'
     && live?.email
     && active.email
     && live.email.toLowerCase() === active.email.toLowerCase()
@@ -696,7 +999,7 @@ async function maybeAutoSwitch(reason = 'poll', { cascadeId = null, resumeMessag
   const forbidden = Boolean(activeAcct?.quota?.forbidden);
   const tokenDead = Boolean(activeAcct?.quota?.tokenDead);
 
-  if (!exhausted && !forbidden && !tokenDead && reason !== 'force') {
+  if (!exhausted && !forbidden && !tokenDead && !force && !forceExhausted && reason !== 'force') {
     const stale = activeAcct?.quota?.network ? ' (quota data stale: network)' : '';
     return {
       action: 'none',
@@ -734,62 +1037,89 @@ async function maybeAutoSwitch(reason = 'poll', { cascadeId = null, resumeMessag
     toPct: best.pct,
   });
 
-  const relayLive = Boolean(state.relay && !state.relay.error && (state.relay.remote || relayStatus().listening));
-  if (relayLive) {
-    const routed = await relayRouteTo(target.id);
-    if (routed.ok) {
-      state.lastSwitchAt = Date.now();
-      state.lastSwitchResult = {
-        ok: true,
-        mode: 'hot',
-        usedLevel: 'relay',
-        email: target.email,
-        at: new Date().toISOString(),
-        reason,
-      };
-      target.lastUsedAt = new Date().toISOString();
-      target.lastSwitchResult = { ok: true, usedLevel: 'relay', at: state.lastSwitchResult.at };
-      state.pool.activeId = target.id;
-      invalidateLiveCache();
-      bumpRev();
-      savePool(state.pool);
-      pushEvent('auto-switch-ok', { to: target.email, level: 'relay', mode: 'hot' });
-      log(`hot switch -> ${target.email} (relay routing only, no restart)`);
-      return {
-        action: 'switched',
-        mode: 'hot',
-        email: target.email,
-        result: state.lastSwitchResult,
-        candidate: best,
-      };
+  if (!isCompliantMode()) {
+    const relayLive = Boolean(state.relay && !state.relay.error && (state.relay.remote || relayStatus().listening));
+    if (relayLive) {
+      const routed = await relayRouteTo(target.id);
+      if (routed.ok) {
+        const nowMs = Date.now();
+        state.lastSwitchAt = nowMs;
+        state.pool.lastSwitchAt = nowMs;
+        state.lastSwitchResult = {
+          ok: true,
+          mode: 'hot',
+          usedLevel: 'relay',
+          email: target.email,
+          at: new Date(nowMs).toISOString(),
+          reason,
+        };
+        target.lastUsedAt = state.lastSwitchResult.at;
+        target.lastSwitchResult = { ok: true, usedLevel: 'relay', at: state.lastSwitchResult.at };
+        state.pool.activeId = target.id;
+        invalidateLiveCache();
+        bumpRev();
+        persistPool();
+        pushEvent('auto-switch-ok', { to: target.email, level: 'relay', mode: 'hot' });
+        log(`hot switch -> ${target.email} (relay routing only, no restart)`);
+        return {
+          action: 'switched',
+          mode: 'hot',
+          email: target.email,
+          previousEmail: activeAcct?.email ?? active.email,
+          result: state.lastSwitchResult,
+          candidate: best,
+        };
+      }
+      log(`relay routing rejected (${routed.error}); falling back to credential write`);
     }
-    log(`relay routing rejected (${routed.error}); falling back to credential write`);
   }
 
   const proxyUrl = await resolveProxyUrlForAccount(target).catch(() => null);
   const res = await switchAccount(target, {
-    level: 'auto',
-    cascadeId,
-    resumeMessage,
-    idleWaitMs: 20000,
+    level: 'soft-or-cred',
+    skipBusyLs: isMathModelHost,
+    allowCredOnlyFallback: isMathModelHost,
+    captureSession: !isMathModelHost,
+    resumeSession: !isMathModelHost,
+    cascadeId: isMathModelHost ? null : cascadeId,
+    resumeMessage: isMathModelHost ? null : resumeMessage,
+    idleWaitMs: isMathModelHost ? 0 : (reason === 'stop-hook' ? 0 : 20000),
     proxyUrl,
   }, log);
-  state.lastSwitchAt = Date.now();
-  state.lastSwitchResult = { ...res, at: new Date().toISOString(), reason, mode: 'restart' };
 
-  target.lastUsedAt = new Date().toISOString();
+  if (res.refreshedToken) {
+    await persistRefreshedToken(target, res.refreshedToken);
+  }
+
+  const nowMs = Date.now();
+  const swMode = res.usedLevel === 'cred-only'
+    ? 'credential'
+    : (res.usedLevel === 'soft' ? 'soft' : 'restart');
+  state.lastSwitchAt = nowMs;
+  if (res.ok) state.pool.lastSwitchAt = nowMs;
+  state.lastSwitchResult = { ...res, at: new Date(nowMs).toISOString(), reason, mode: swMode };
+
+  target.lastUsedAt = state.lastSwitchResult.at;
   target.lastSwitchResult = { ok: res.ok, usedLevel: res.usedLevel, at: state.lastSwitchResult.at };
 
   if (res.ok) {
     state.pool.activeId = target.id;
     invalidateLiveCache();
-    pushEvent('auto-switch-ok', { to: target.email, level: res.usedLevel, mode: 'restart' });
+    pushEvent('auto-switch-ok', { to: target.email, level: res.usedLevel, mode: swMode });
+    log(`auto switch -> ${target.email} (${res.usedLevel})`);
   } else {
     pushEvent('auto-switch-fail', { to: target.email, error: res.error });
   }
   bumpRev();
-  savePool(state.pool);
-  return { action: res.ok ? 'switched' : 'failed', result: res, candidate: best };
+  persistPool();
+  return {
+    action: res.ok ? 'switched' : 'failed',
+    mode: swMode,
+    email: target.email,
+    previousEmail: activeAcct?.email ?? active.email,
+    result: res,
+    candidate: best,
+  };
 }
 
 // ------------------------------------------------------------ auto repatch
@@ -817,6 +1147,13 @@ function safeGetPatchStatus(opts = {}) {
   }
 }
 
+function quoteWinArg(arg) {
+  const s = String(arg ?? '');
+  if (s.length === 0) return '""';
+  if (!/[\s"&|<>^()]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
 function spawnSwapAndRelaunch({ relaunch = true } = {}) {
   const scriptPath = join(PLUGIN_ROOT, 'scripts', 'auto-patch.mjs');
   if (!existsSync(scriptPath)) {
@@ -826,8 +1163,37 @@ function spawnSwapAndRelaunch({ relaunch = true } = {}) {
   if (!nodeExe) {
     throw new Error('standalone node.exe not found; staged patches will apply on next Antigravity launch');
   }
-  const args = [scriptPath, '--swap-and-relaunch'];
+  const args = [scriptPath, '--swap-and-relaunch', '--data-dir', DATA_DIR];
   if (!relaunch) args.push('--no-relaunch');
+
+  if (process.platform === 'win32') {
+    const cmdLine = [nodeExe, ...args, '--detached-worker'].map(quoteWinArg).join(' ');
+    const psScript = [
+      '$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly;',
+      '$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:AG_DETACHED_CMD; ProcessStartupInformation = $si };',
+      'if ($r.ReturnValue -ne 0) { exit ([int]$r.ReturnValue) };',
+      'Write-Output ("PID=" + $r.ProcessId)',
+    ].join(' ');
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+        {
+          env: { ...cleanDaemonEnv(), AG_DETACHED_CMD: cmdLine },
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 10000,
+        },
+      );
+      const m = String(out || '').match(/PID=(\d+)/);
+      const pid = m ? Number(m[1]) : null;
+      log(`spawned detached autopatch worker via WMI (pid=${pid})`);
+      return pid;
+    } catch (e) {
+      log(`WMI detached spawn failed (${e?.message || e}); falling back to child_process.spawn`);
+    }
+  }
+
   const child = spawn(nodeExe, args, {
     detached: true,
     env: cleanDaemonEnv(),
@@ -839,6 +1205,8 @@ function spawnSwapAndRelaunch({ relaunch = true } = {}) {
 }
 
 async function maybeAutoRepatchAfterUpdate() {
+  if (isCompliantMode()) return { ok: true, skipped: 'compliant-mode' };
+  if (IS_STANDALONE || HOST_APP === 'mathmodel') return { ok: true, skipped: 'standalone-host' };
   if (autopatchInFlight || process.platform !== 'win32') return { ok: true, skipped: 'platform-or-busy' };
   if (state.pool?.settings?.autoPatchOnUpdate === false) return { ok: true, skipped: 'disabled' };
   autopatchInFlight = true;
@@ -895,6 +1263,19 @@ function startPollLoop() {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
     try {
+      reloadSharedStoresIfChanged({ bump: true });
+      if (IS_STANDALONE || HOST_APP === 'mathmodel') {
+        const freshCutoff = Date.now() - Math.max(15000, period * 0.8);
+        const hasFreshQuota = (state.pool?.accounts || []).some((a) => {
+          if (a.disabled || !a.quota?.fetchedAt) return false;
+          const ts = Date.parse(a.quota.fetchedAt);
+          return Number.isFinite(ts) && ts >= freshCutoff;
+        });
+        if (hasFreshQuota) {
+          await maybeAutoSwitch('poll');
+          return;
+        }
+      }
       await poll();
       await maybeAutoSwitch('poll');
       await maybeAutoRepatchAfterUpdate();
@@ -909,27 +1290,31 @@ function startPollLoop() {
 
 function registerRoutes(app) {
   app.page('/', () => {
-  return new Response(readUiAsset('index.html'), { contentType: 'text/html; charset=utf-8' });
+  const v = computeUiAssetVersion();
+  const html = readUiAsset('index.html')
+    .replace('href="/style.css"', `href="/style.css?v=${v}"`)
+    .replace(/src="\/(app|liquid-glass|react-bits|aero-shards)\.js"/g, `src="/$1.js?v=${v}"`);
+  return new Response(html, { contentType: 'text/html; charset=utf-8', headers: NO_CACHE_HEADERS });
 });
 
 app.page('/app.js', () => {
-  return new Response(readUiAsset('app.js'), { contentType: 'application/javascript; charset=utf-8' });
+  return new Response(readUiAsset('app.js'), { contentType: 'application/javascript; charset=utf-8', headers: NO_CACHE_HEADERS });
 });
 
 app.page('/liquid-glass.js', () => {
-  return new Response(readUiAsset('liquid-glass.js'), { contentType: 'application/javascript; charset=utf-8' });
+  return new Response(readUiAsset('liquid-glass.js'), { contentType: 'application/javascript; charset=utf-8', headers: NO_CACHE_HEADERS });
 });
 
 app.page('/react-bits.js', () => {
-  return new Response(readUiAsset('react-bits.js'), { contentType: 'application/javascript; charset=utf-8' });
+  return new Response(readUiAsset('react-bits.js'), { contentType: 'application/javascript; charset=utf-8', headers: NO_CACHE_HEADERS });
 });
 
 app.page('/aero-shards.js', () => {
-  return new Response(readUiAsset('aero-shards.js'), { contentType: 'application/javascript; charset=utf-8' });
+  return new Response(readUiAsset('aero-shards.js'), { contentType: 'application/javascript; charset=utf-8', headers: NO_CACHE_HEADERS });
 });
 
 app.page('/style.css', () => {
-  return new Response(readUiAsset('style.css'), { contentType: 'text/css; charset=utf-8' });
+  return new Response(readUiAsset('style.css'), { contentType: 'text/css; charset=utf-8', headers: NO_CACHE_HEADERS });
 });
 
 try {
@@ -947,7 +1332,7 @@ try {
 
 /** Snapshot for the panel. Supports ?slim=1&sinceRev=<rev> for fast no-op poll ticks. */
 app.api('/api/state', async (body = {}) => {
-  reloadTokenUsageIfChanged({ bump: true });
+  reloadSharedStoresIfChanged({ bump: true });
   const slim = body.slim === '1' || body.slim === true || body.slim === 'true';
   const sinceRev = body.sinceRev !== undefined && body.sinceRev !== '' ? Number(body.sinceRev) : null;
   if (slim && sinceRev !== null && sinceRev === state.rev && !state.pollProgress.running) {
@@ -956,8 +1341,12 @@ app.api('/api/state', async (body = {}) => {
   return buildStatePayload({ slim });
 }, 'GET');
 
+/** Lightweight polling endpoint for live token generation speed (tok/s). */
+app.api('/api/token-speed', async () => fetchTokenSpeedSnapshot(), 'GET');
+
 /** Force a quota refresh (all accounts, single account, or non-blocking async). */
 app.api('/api/refresh', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const id = body.id ? String(body.id) : null;
   const forceCatalog = body.forceCatalog !== false;
   const isAsync = Boolean(body.async) && !id;
@@ -994,6 +1383,7 @@ app.api('/api/refresh', async (body = {}) => {
 
 /** Switch to a specific account by id or email. */
 app.api('/api/switch', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const key = String(body.id || body.email || '').toLowerCase();
   const acct = state.pool.accounts.find(
     (a) => a.id === key || a.email.toLowerCase() === key);
@@ -1008,58 +1398,97 @@ app.api('/api/switch', async (body = {}) => {
 
   pushEvent('manual-switch-start', { to: acct.email });
 
-  const relayLive = Boolean(state.relay && !state.relay.error && (state.relay.remote || relayStatus().listening));
-  if (relayLive && body.mode !== 'restart') {
-    const hot = await relayRouteTo(acct.id);
-    if (hot.ok) {
-      state.lastSwitchAt = Date.now();
-      state.lastSwitchResult = {
-        ok: true, mode: 'hot', usedLevel: 'relay', email: acct.email,
-        at: new Date().toISOString(), reason: 'manual',
-      };
-      acct.lastUsedAt = new Date().toISOString();
-      acct.lastSwitchResult = { ok: true, usedLevel: 'relay', at: state.lastSwitchResult.at };
-      state.pool.activeId = acct.id;
-      invalidateLiveCache();
-      bumpRev();
-      savePool(state.pool);
-      pushEvent('manual-switch-ok', { to: acct.email, level: 'relay', mode: 'hot' });
-      return {
-        ok: true,
-        mode: 'hot',
-        result: state.lastSwitchResult,
-        state: await buildStatePayload({ slim: true }),
-      };
+  if (!isCompliantMode()) {
+    const relayLive = Boolean(state.relay && !state.relay.error && (state.relay.remote || relayStatus().listening));
+    if (relayLive && body.mode !== 'restart') {
+      const hot = await relayRouteTo(acct.id);
+      if (hot.ok) {
+        const nowMs = Date.now();
+        state.lastSwitchAt = nowMs;
+        state.pool.lastSwitchAt = nowMs;
+        state.lastSwitchResult = {
+          ok: true, mode: 'hot', usedLevel: 'relay', email: acct.email,
+          at: new Date(nowMs).toISOString(), reason: 'manual',
+        };
+        acct.lastUsedAt = state.lastSwitchResult.at;
+        acct.lastSwitchResult = { ok: true, usedLevel: 'relay', at: state.lastSwitchResult.at };
+        state.pool.activeId = acct.id;
+        invalidateLiveCache();
+        bumpRev();
+        persistPool();
+        pushEvent('manual-switch-ok', { to: acct.email, level: 'relay', mode: 'hot' });
+        return {
+          ok: true,
+          mode: 'hot',
+          result: state.lastSwitchResult,
+          state: await buildStatePayload({ slim: true }),
+        };
+      }
+      log(`relay switch rejected (${hot.error}); falling back to credential write`);
     }
-    log(`relay switch rejected (${hot.error}); falling back to credential write`);
   }
 
+  const isMathModelHost = IS_STANDALONE || HOST_APP === 'mathmodel';
   const proxyUrl = await resolveProxyUrlForAccount(acct).catch(() => null);
   const res = await switchAccount(acct, {
-    level: body.level || 'auto',
-    cascadeId: body.cascadeId || null,
-    idleWaitMs: body.idleWaitMs !== undefined ? Number(body.idleWaitMs) : 180000,
+    level: body.level || 'soft-or-cred',
+    skipBusyLs: isMathModelHost,
+    allowCredOnlyFallback: isMathModelHost,
+    captureSession: !isMathModelHost,
+    resumeSession: !isMathModelHost,
+    cascadeId: isMathModelHost ? null : (body.cascadeId || null),
+    idleWaitMs: isMathModelHost ? 0 : (body.idleWaitMs !== undefined ? Number(body.idleWaitMs) : 20000),
     proxyUrl,
   }, log);
-  state.lastSwitchAt = Date.now();
-  state.lastSwitchResult = { ...res, at: new Date().toISOString(), reason: 'manual', mode: 'restart' };
-  acct.lastUsedAt = new Date().toISOString();
+
+  if (res.refreshedToken) {
+    await persistRefreshedToken(acct, res.refreshedToken);
+  }
+
+  const nowMs = Date.now();
+  const swMode = res.usedLevel === 'cred-only'
+    ? 'credential'
+    : (res.usedLevel === 'soft' ? 'soft' : 'restart');
+  state.lastSwitchAt = nowMs;
+  if (res.ok) state.pool.lastSwitchAt = nowMs;
+  state.lastSwitchResult = { ...res, at: new Date(nowMs).toISOString(), reason: 'manual', mode: swMode };
+  acct.lastUsedAt = state.lastSwitchResult.at;
   acct.lastSwitchResult = { ok: res.ok, usedLevel: res.usedLevel, at: state.lastSwitchResult.at };
   if (res.ok) {
     state.pool.activeId = acct.id;
     invalidateLiveCache();
-    pushEvent('manual-switch-ok', { to: acct.email, level: res.usedLevel, mode: 'restart' });
+    pushEvent('manual-switch-ok', { to: acct.email, level: res.usedLevel, mode: swMode });
   } else {
     pushEvent('manual-switch-fail', { to: acct.email, error: res.error });
   }
   bumpRev();
-  savePool(state.pool);
+  persistPool();
   return {
     ok: res.ok,
-    mode: 'restart',
+    mode: swMode,
     result: res,
     state: await buildStatePayload({ slim: true }),
   };
+});
+
+/** Check and perform auto-switch if eligible (used by MathModel ACP adapter and hooks). */
+app.api('/api/auto-switch', async (body = {}) => {
+  reloadSharedStoresIfChanged();
+  const quotaError = Boolean(body.quotaError);
+  const reason = String(body.reason || (quotaError ? 'agy-quota-error' : 'api-auto-switch'));
+  const force = Boolean(body.force);
+  if (quotaError) {
+    const active = await currentActive().catch(() => ({ id: null }));
+    if (active?.id) {
+      await poll({ force: true, forceCatalog: false, accountIds: [active.id] }).catch(() => {});
+    }
+  }
+  const res = await maybeAutoSwitch(reason, {
+    force,
+    forceExhausted: quotaError,
+    skipCooldown: quotaError,
+  });
+  return { ok: true, ...res };
 });
 
 app.api('/api/oauth/start', async (body = {}) => {
@@ -1080,6 +1509,7 @@ app.api('/api/oauth/poll', async (body = {}) => {
   if (!f) return { ok: false, error: 'flow not found' };
 
   if (f.status === 'done' && f.account) {
+    reloadSharedStoresIfChanged();
     const acct = f.account;
     const id = accountIdFor(acct.email);
     const existing = state.pool.accounts.find((a) => a.id === id);
@@ -1123,7 +1553,7 @@ app.api('/api/oauth/poll', async (body = {}) => {
       });
     }
     bumpRev();
-    savePool(state.pool);
+    persistPool();
     pushEvent(wasReauth ? 'oauth-reauth' : 'oauth-added', { email: acct.email });
     forgetFlow(f.id);
     relaySyncIfRemote({ unbanIds: [id] }).catch(() => {});
@@ -1186,6 +1616,7 @@ app.api('/api/oauth/reauth', async (body = {}) => {
 const relayExhaustRefreshTimers = new Map();
 
 app.api('/api/relay-report', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const id = String(body.accountId || '');
   const patch = body.patch || {};
   const acct = state.pool.accounts.find((a) => a.id === id);
@@ -1213,7 +1644,7 @@ app.api('/api/relay-report', async (body = {}) => {
 
   if (changed) {
     bumpRev();
-    savePool(state.pool);
+    persistPool();
   }
 
   if (patch.quota?.headroomPct === 0 && !acct.disabled && !relayExhaustRefreshTimers.has(acct.id)) {
@@ -1229,6 +1660,7 @@ app.api('/api/relay-report', async (body = {}) => {
 
 /** Add single or batch accounts from pasted refresh tokens or JSON. */
 app.api('/api/add-token', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const parsed = parseManualInput(body.token);
   if (!parsed.ok) {
     return { ok: false, error: parsed.errors[0] || '未识别到有效的 refresh token', errors: parsed.errors };
@@ -1272,7 +1704,7 @@ app.api('/api/add-token', async (body = {}) => {
       expires_in: ref.expires_in ?? 3599,
       expiry_timestamp: Math.floor(Date.now() / 1000) + (ref.expires_in ?? 3599),
       project_id: token.project_id || proj.projectId || 'aicode-consumers',
-      oauth_client_key: clientKey,
+      oauth_client_key: ref.clientKey || clientKey,
       email,
       is_gcp_tos: Boolean(token.is_gcp_tos),
     };
@@ -1331,7 +1763,7 @@ app.api('/api/add-token', async (body = {}) => {
   }
 
   bumpRev();
-  savePool(state.pool);
+  persistPool();
   relaySyncIfRemote({ unbanIds: addedIds }).catch(() => {});
   poll({ force: true, forceCatalog: false, accountIds: addedIds }).catch(() => {});
 
@@ -1348,6 +1780,7 @@ app.api('/api/add-token', async (body = {}) => {
 });
 
 app.api('/api/settings', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const s = state.pool.settings;
   if (body.autoSwitch !== undefined) s.autoSwitch = Boolean(body.autoSwitch);
   if (body.thresholdPct !== undefined) {
@@ -1371,9 +1804,19 @@ app.api('/api/settings', async (body = {}) => {
   if (body.autoPatchOnUpdate !== undefined) {
     s.autoPatchOnUpdate = Boolean(body.autoPatchOnUpdate);
   }
+  let apiKeyUpdated = false;
+  if (body.geminiApiKey !== undefined) {
+    const trimmedKey = String(body.geminiApiKey || '').trim();
+    if (trimmedKey && !isValidGeminiApiKey(trimmedKey)) {
+      return { ok: false, error: '无效的 Gemini API Key（需以 AIza 开头，可从 https://aistudio.google.com/apikey 获取）' };
+    }
+    s.geminiApiKey = trimmedKey;
+    apiKeyUpdated = true;
+  }
   bumpRev();
-  savePool(state.pool);
-  relaySyncIfRemote().catch(() => {});
+  persistPool();
+  if (apiKeyUpdated) await relaySyncIfRemote().catch(() => {});
+  else relaySyncIfRemote().catch(() => {});
   startPollLoop();
   pushEvent('settings', {
     autoSwitch: s.autoSwitch,
@@ -1382,11 +1825,13 @@ app.api('/api/settings', async (body = {}) => {
     multiConversationMode: s.multiConversationMode,
     tokenRange: s.tokenRange,
     autoPatchOnUpdate: s.autoPatchOnUpdate,
+    geminiApiKeyConfigured: isValidGeminiApiKey(s.geminiApiKey),
   });
-  return { ok: true, settings: s, state: await buildStatePayload({ slim: true }) };
+  return { ok: true, settings: sanitizePoolSettings(s), state: await buildStatePayload({ slim: true }) };
 });
 
 app.api('/api/conversation/bind', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const convId = String(body.conversationId || '').trim();
   if (!convId) return { ok: false, error: 'conversationId is required' };
 
@@ -1407,7 +1852,7 @@ app.api('/api/conversation/bind', async (body = {}) => {
   pruneConversationBindings(state.pool);
   state.convCache = { data: [], at: 0 };
   bumpRev();
-  savePool(state.pool);
+  persistPool();
   relaySyncIfRemote().catch(() => {});
   pushEvent('conversation-bind', {
     conversationId: convId.slice(0, 12),
@@ -1424,6 +1869,7 @@ app.api('/api/conversation/bind', async (body = {}) => {
 
 /** Enable/disable, pin/unpin, rename/note, delete, or restore an account. */
 app.api('/api/account', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const act = String(body.action || '');
 
   if (act === 'restore') {
@@ -1438,7 +1884,7 @@ app.api('/api/account', async (body = {}) => {
       state.pool.accounts.push(acct);
     }
     bumpRev();
-    savePool(state.pool);
+    persistPool();
     relaySyncIfRemote({ unbanIds: [acct.id] }).catch(() => {});
     pushEvent('account-restore', { email: acct.email });
     return { ok: true, email: acct.email, state: await buildStatePayload({ slim: true }) };
@@ -1462,12 +1908,12 @@ app.api('/api/account', async (body = {}) => {
     state.trash.set(undoToken, { account: gone, deletedAt: Date.now(), timer });
 
     if (purgeAccountHistory(state.history, gone.id)) {
-      try { saveHistory(state.history); } catch { /* ignore */ }
+      try { persistHistory(); } catch { /* ignore */ }
     }
 
     bumpRev();
     pruneConversationBindings(state.pool);
-    savePool(state.pool);
+    persistPool();
     relaySyncIfRemote().catch(() => {});
     pushEvent('account-delete', { email: gone.email });
     return {
@@ -1518,12 +1964,13 @@ app.api('/api/account', async (body = {}) => {
   }
 
   bumpRev();
-  savePool(state.pool);
+  persistPool();
   relaySyncIfRemote({ unbanIds }).catch(() => {});
   return { ok: true, state: await buildStatePayload({ slim: true }) };
 });
 
 app.api('/api/token-usage/reset', async (body = {}) => {
+  reloadSharedStoresIfChanged();
   const rawId = body.id ? String(body.id).trim() : null;
   let acct = null;
   let accountId = null;
@@ -1549,7 +1996,7 @@ app.api('/api/token-usage/reset', async (body = {}) => {
     saveTokenUsage(state.tokenUsage, DATA_DIR);
   }
 
-  state.tokenUsageMtime = -1;
+  state.tokenUsageSig = null;
   reloadTokenUsageIfChanged();
   bumpRev();
   pushEvent('token-usage-reset', { target: acct ? acct.email : 'all' });
@@ -1557,11 +2004,12 @@ app.api('/api/token-usage/reset', async (body = {}) => {
 });
 
 app.api('/api/export', async () => {
-  reloadTokenUsageIfChanged();
+  reloadSharedStoresIfChanged();
   return buildSanitizedExport(state.pool, state.proxyStore, state.tokenUsage);
 }, 'GET');
 
 app.api('/api/diagnostics', async () => {
+  reloadSharedStoresIfChanged();
   const now = Date.now();
   if (!state.backendCache.data || now - state.backendCache.at > 15000) {
     state.backendCache = { data: describeBackend(), at: now };
@@ -1570,20 +2018,27 @@ app.api('/api/diagnostics', async () => {
   if (state.relay?.remote && state.relay?.url) {
     remoteHealth = await connectRemoteRelay(state.relay.url);
   }
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
-  reloadTokenUsageIfChanged();
   const proxyCore = await getCachedProxyCoreStatus({ force: true });
   const gNode = state.proxyStore.globalProxyId
     ? state.proxyStore.proxies.find((p) => p.id === state.proxyStore.globalProxyId)
     : null;
   const relayMeta = buildRelayStatus();
   const appProxy = buildAppProxyPayload(remoteHealth || relayMeta);
+  const agyCli = await getCachedAgyCliInfo({ checkProxy: true, force: true });
   return {
     ok: true,
     now: new Date().toISOString(),
     startedAt: state.startedAt,
     env: detectEnv(),
     poolCount: state.pool.accounts.length,
+    compliance: {
+      mode: isCompliantMode() ? 'compliant' : 'legacy',
+      termsUrl: OFFICIAL_TERMS_URL,
+      appealUrl: OFFICIAL_APPEAL_URL,
+      geminiApiKeyConfigured: isValidGeminiApiKey(state.pool.settings?.geminiApiKey),
+      geminiApiKeyMasked: maskGeminiApiKey(state.pool.settings?.geminiApiKey),
+      agyCli,
+    },
     multiConversationMode: state.pool.settings.multiConversationMode || 'isolate',
     bindingsCount: Object.keys(state.pool.conversationBindings || {}).length,
     dpapiCache: getDpapiCacheStats(),
@@ -1602,6 +2057,25 @@ app.api('/api/diagnostics', async () => {
     },
   };
 }, 'GET');
+
+app.api('/api/mathmodel/sync-provider', async (body = {}) => {
+  try {
+    reloadSharedStoresIfChanged();
+    const { syncMathModelProvider } = await import('../../mathmodel/sync-provider.mjs');
+    const relayMeta = buildRelayStatus();
+    const r = syncMathModelProvider({
+      activate: Boolean(body.activate),
+      noBackup: Boolean(body.noBackup),
+      geminiApiOnly: Boolean(body.geminiApiOnly),
+      relayUrl: state.relay?.url || `http://127.0.0.1:${process.env.ANTIGRAVITY_POOL_RELAY_PORT || 18090}`,
+      proxyUrl: relayMeta.appProxyUrl ?? undefined,
+    });
+    pushEvent('mathmodel-sync', { ok: r.ok, modelCount: r.modelCount ?? 0, transportMode: r.transportMode ?? null });
+    return r;
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+});
 
 // ------------------------------------------------------------ autopatch routes
 
@@ -1629,6 +2103,9 @@ app.api('/api/autopatch/enable-update', async () => {
 });
 
 app.api('/api/autopatch/apply', async (body = {}) => {
+  if (isCompliantMode()) {
+    return { ok: false, error: '合规模式下禁止修改 Antigravity 客户端二进制文件；如需还原官方原版请点击「还原官方原版」' };
+  }
   try {
     const relaunch = body?.relaunch !== false;
     const res = applyAllPatches({ dataDir: DATA_DIR, stageOnly: false, ensureUpdate: true, log });
@@ -1652,11 +2129,31 @@ app.api('/api/autopatch/apply', async (body = {}) => {
   }
 });
 
+app.api('/api/autopatch/restore', async () => {
+  try {
+    const res = restoreOfficialBinaries({ dataDir: DATA_DIR, log });
+    bumpRev();
+    pushEvent('autopatch-restore', {
+      ok: Boolean(res.ok),
+      locked: Boolean(res.locked),
+      asar: res.asar?.status ?? null,
+      ls: res.ls?.status ?? null,
+    });
+    return {
+      ok: Boolean(res.ok),
+      ...res,
+      state: await buildStatePayload({ slim: true }),
+    };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+});
+
 // --------------------------------------------------------------- proxy routes
 
 async function afterProxyMutation() {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
-  saveProxyStore(state.proxyStore);
+  if (!state.proxyStore) reloadSharedStoresIfChanged();
+  persistProxyStore();
   const core = await syncProxyCore(state.proxyStore, { log });
   state.proxyCoreCache = { data: await getProxyCoreStatus(state.proxyStore), at: Date.now() };
   bumpRev();
@@ -1665,7 +2162,7 @@ async function afterProxyMutation() {
 }
 
 app.api('/api/proxies/status', async () => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const core = await getCachedProxyCoreStatus({ force: true });
   return {
     ok: true,
@@ -1676,11 +2173,11 @@ app.api('/api/proxies/status', async () => {
 }, 'GET');
 
 app.api('/api/proxies/core/install', async () => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const inst = await installMihomoCore({ onLog: log });
   if (!inst.ok) return { ok: false, error: inst.error };
   state.proxyStore.corePath = inst.path;
-  saveProxyStore(state.proxyStore);
+  persistProxyStore();
   const synced = await syncProxyCore(state.proxyStore, { forceRestart: true, log });
   const core = await getProxyCoreStatus(state.proxyStore);
   state.proxyCoreCache = { data: core, at: Date.now() };
@@ -1698,7 +2195,7 @@ app.api('/api/proxies/core/install', async () => {
 });
 
 app.api('/api/proxies/core/restart', async () => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const synced = await syncProxyCore(state.proxyStore, { forceRestart: true, log });
   const core = await getProxyCoreStatus(state.proxyStore);
   state.proxyCoreCache = { data: core, at: Date.now() };
@@ -1714,7 +2211,7 @@ app.api('/api/proxies/core/restart', async () => {
 });
 
 app.api('/api/proxies/import', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const url = body.url ? String(body.url).trim() : '';
   const text = body.text ? String(body.text) : '';
   const format = ['clash', 'v2ray'].includes(body.format) ? body.format : 'auto';
@@ -1747,7 +2244,7 @@ app.api('/api/proxies/import', async (body = {}) => {
     subscription: subInfo,
     replaceSubscriptionNodes: Boolean(subInfo),
   });
-  saveProxyStore(state.proxyStore);
+  persistProxyStore();
 
   let core = await getProxyCoreStatus(state.proxyStore);
   const needsCore = parsed.nodes.some((n) => n.type !== 'http' && n.type !== 'socks5');
@@ -1755,7 +2252,7 @@ app.api('/api/proxies/import', async (body = {}) => {
     const inst = await installMihomoCore({ onLog: log });
     if (inst.ok) {
       state.proxyStore.corePath = inst.path;
-      saveProxyStore(state.proxyStore);
+      persistProxyStore();
     }
   }
 
@@ -1773,7 +2270,7 @@ app.api('/api/proxies/import', async (body = {}) => {
 });
 
 app.api('/api/proxies/refresh-sub', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const id = String(body.id || '').trim();
   const sub = state.proxyStore.subscriptions.find((s) => s.id === id);
   if (!sub) return { ok: false, error: '订阅不存在' };
@@ -1785,7 +2282,7 @@ app.api('/api/proxies/refresh-sub', async (body = {}) => {
   }
   if (!res.ok) {
     sub.lastError = res.error || '更新失败';
-    saveProxyStore(state.proxyStore);
+    persistProxyStore();
     bumpRev();
     return { ok: false, error: sub.lastError, state: await buildStatePayload({ slim: true }) };
   }
@@ -1812,7 +2309,7 @@ app.api('/api/proxies/refresh-sub', async (body = {}) => {
 });
 
 app.api('/api/proxies/delete-sub', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const id = String(body.id || '').trim();
   const deleteNodes = body.deleteNodes !== false;
   const idx = state.proxyStore.subscriptions.findIndex((s) => s.id === id);
@@ -1833,7 +2330,7 @@ app.api('/api/proxies/delete-sub', async (body = {}) => {
 });
 
 app.api('/api/proxies/global', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const proxyId = body.proxyId ? String(body.proxyId).trim() : null;
   if (proxyId) {
     const node = state.proxyStore.proxies.find((p) => p.id === proxyId);
@@ -1847,7 +2344,7 @@ app.api('/api/proxies/global', async (body = {}) => {
 });
 
 app.api('/api/proxies/app', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const mode = ['inherit', 'direct', 'node'].includes(body.mode) ? body.mode : 'inherit';
   const proxyId = mode === 'node' && body.proxyId ? String(body.proxyId).trim() : null;
   if (mode === 'node') {
@@ -1869,7 +2366,7 @@ app.api('/api/proxies/app', async (body = {}) => {
 });
 
 app.api('/api/proxies/delete', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   if (body.clearAll) {
     state.proxyStore.proxies = [];
     state.proxyStore.subscriptions = [];
@@ -1891,7 +2388,7 @@ app.api('/api/proxies/delete', async (body = {}) => {
 });
 
 app.api('/api/proxies/get', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const id = String(body.id || '').trim();
   const node = state.proxyStore.proxies.find((p) => p.id === id);
   if (!node) return { ok: false, error: '代理节点不存在' };
@@ -1911,7 +2408,7 @@ app.api('/api/proxies/get', async (body = {}) => {
 });
 
 app.api('/api/proxies/update', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const id = String(body.id || '').trim();
   const res = updateProxyNode(state.proxyStore, id, {
     name: body.name,
@@ -1927,7 +2424,7 @@ app.api('/api/proxies/update', async (body = {}) => {
   let testResult = null;
   if (body.testAfterSave) {
     testResult = await testProxyNode(state.proxyStore, res.node.id, { checkIp: true, log });
-    saveProxyStore(state.proxyStore);
+    persistProxyStore();
     bumpRev();
   }
 
@@ -1949,13 +2446,13 @@ app.api('/api/proxies/update', async (body = {}) => {
 });
 
 app.api('/api/proxies/test', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const id = body.id ? String(body.id).trim() : null;
 
   if (id) {
     const checkIp = body.checkIp !== false;
     const res = await testProxyNode(state.proxyStore, id, { checkIp, log });
-    saveProxyStore(state.proxyStore);
+    persistProxyStore();
     bumpRev();
     return { ok: res.ok, ...res, state: await buildStatePayload({ slim: true }) };
   }
@@ -1974,13 +2471,13 @@ app.api('/api/proxies/test', async (body = {}) => {
     }
   }
   await Promise.all(Array.from({ length: Math.min(6, nodes.length) }, worker));
-  saveProxyStore(state.proxyStore);
+  persistProxyStore();
   bumpRev();
   return { ok: true, results, state: await buildStatePayload({ slim: true }) };
 });
 
 app.api('/api/account/proxy', async (body = {}) => {
-  if (!state.proxyStore) state.proxyStore = loadProxyStore();
+  reloadSharedStoresIfChanged();
   const key = String(body.id || body.email || '').toLowerCase();
   const acct = state.pool.accounts.find((a) => a.id === key || a.email.toLowerCase() === key);
   if (!acct) return { ok: false, error: 'account not found' };
@@ -2103,6 +2600,19 @@ app.api('/api/hook', async (body = {}) => {
 
 // ------------------------------------------------------------------ relay glue
 
+function readHeadUtf8(filePath, maxBytes = 64 * 1024) {
+  const st = statSync(filePath);
+  const len = Math.min(st.size, maxBytes);
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(len);
+    readSync(fd, buf, 0, len, 0);
+    return buf.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readTailUtf8(filePath, maxBytes = 256 * 1024) {
   const st = statSync(filePath);
   const readFrom = Math.max(0, st.size - maxBytes);
@@ -2117,24 +2627,57 @@ function readTailUtf8(filePath, maxBytes = 256 * 1024) {
   }
 }
 
+function extractLatestCloudCodeOverride(headText, tailText) {
+  const re = /Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable:\s*"([^"]+)"/;
+  const marker = 'Starting language server process';
+  const tailIdx = typeof tailText === 'string' ? tailText.lastIndexOf(marker) : -1;
+  if (tailIdx >= 0) {
+    const m = tailText.slice(tailIdx).match(re);
+    return m ? m[1] : null;
+  }
+  const headIdx = typeof headText === 'string' ? headText.lastIndexOf(marker) : -1;
+  if (headIdx >= 0) {
+    const m = headText.slice(headIdx).match(re);
+    return m ? m[1] : null;
+  }
+  const mTail = typeof tailText === 'string' ? tailText.match(re) : null;
+  if (mTail) return mTail[1];
+  const mHead = typeof headText === 'string' ? headText.match(re) : null;
+  return mHead ? mHead[1] : null;
+}
+
 function isRelayActive() {
   try {
     const want = String(state.relay?.port ?? process.env.ANTIGRAVITY_POOL_RELAY_PORT ?? 18090);
-    const matchesRelayUrl = (url) => url.includes(`:${want}`) || url.includes('127.0.0.1') || url.includes('localhost');
+    const matchesRelayUrl = (url) => Boolean(url) && (url.includes(`:${want}`) || url.includes('127.0.0.1') || url.includes('localhost'));
 
     if (process.env.CLOUD_CODE_URL && matchesRelayUrl(process.env.CLOUD_CODE_URL)) {
       return true;
     }
 
     if (process.platform === 'win32') {
-      const logPath = join(
-        process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'),
-        'Antigravity', 'logs', 'language_server.log'
-      );
-      if (!existsSync(logPath)) return false;
-      const text = readTailUtf8(logPath);
-      const m = text.match(/Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable:\s*"([^"]+)"/);
-      return Boolean(m && matchesRelayUrl(m[1]));
+      const roaming = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+      const logPath = join(roaming, 'Antigravity', 'logs', 'language_server.log');
+      if (existsSync(logPath)) {
+        const head = readHeadUtf8(logPath);
+        const tail = readTailUtf8(logPath);
+        if (matchesRelayUrl(extractLatestCloudCodeOverride(head, tail))) return true;
+      }
+      const chained = detectChainedLocalProxy({ relayPort: Number(want), dataDir: DATA_DIR });
+      if (chained) {
+        const mainLogPath = join(roaming, 'Antigravity', 'logs', 'main.log');
+        if (existsSync(mainLogPath)) {
+          const tail = readTailUtf8(mainLogPath);
+          const spawnIdx = tail.lastIndexOf('Spawning:');
+          if (spawnIdx >= 0) {
+            const m = tail.slice(spawnIdx).match(/--cloud_code_endpoint\s+(\S+)/);
+            if (m && m[1].replace(/\/+$/, '').toLowerCase() === chained.url.toLowerCase()) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
     }
 
     const hubLogDir = join(homedir(), '.antigravity-hub-server', 'data');
@@ -2144,9 +2687,9 @@ function isRelayActive() {
         .map((f) => ({ f, p: join(hubLogDir, f), m: statSync(join(hubLogDir, f)).mtimeMs }))
         .sort((a, b) => b.m - a.m);
       for (const item of files.slice(0, 3)) {
-        const text = readTailUtf8(item.p);
-        const m = text.match(/Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable:\s*"([^"]+)"/);
-        if (m && matchesRelayUrl(m[1])) return true;
+        const head = readHeadUtf8(item.p);
+        const tail = readTailUtf8(item.p);
+        if (matchesRelayUrl(extractLatestCloudCodeOverride(head, tail))) return true;
       }
     }
 
@@ -2183,8 +2726,9 @@ function writeRelayMarker(info) {
       appProxyUrl: info.appProxyUrl ?? null,
       buildId: info.buildId ?? RELAY_BUILD_ID,
       upstream: info.upstream,
+      complianceMode: isCompliantMode() ? 'compliant' : 'legacy',
       writtenAt: new Date().toISOString(),
-      note: 'Set CLOUD_CODE_URL to this URL before launching Antigravity to enable hot switching.',
+      note: 'Compliant network proxy & official Gemini API bridge. Set HTTP_PROXY/HTTPS_PROXY to appProxyUrl.',
     }, null, 2), 'utf8');
   } catch (e) {
     log(`relay.json write failed: ${e.message}`);
@@ -2238,6 +2782,7 @@ function buildRelayStatus() {
     port: remote ? (relay.port ?? null) : (local.port ?? null),
     url: relay.url ?? (local.port ? `http://127.0.0.1:${local.port}` : null),
     buildId: src?.buildId ?? relay.buildId ?? null,
+    complianceMode: isCompliantMode() ? 'compliant' : 'legacy',
     appProxyPort: src?.appProxyPort ?? relay.appProxyPort ?? null,
     appProxyUrl: src?.appProxyUrl ?? relay.appProxyUrl ?? null,
     appProxy: src?.appProxy ?? null,
@@ -2384,15 +2929,41 @@ async function backfillTokenMeta() {
       changed = true;
     }
   }
-  if (changed) savePool(state.pool);
+  if (changed) persistPool();
+}
+
+function ensurePluginEnabledInConfig() {
+  const cfgPath = join(homedir(), '.gemini', 'config', 'config.json');
+  try {
+    if (!existsSync(cfgPath)) return false;
+    const raw = readFileSync(cfgPath, 'utf8');
+    const cfg = JSON.parse(raw);
+    if (!cfg || typeof cfg !== 'object') return false;
+    if (!cfg.plugins || typeof cfg.plugins !== 'object' || Array.isArray(cfg.plugins)) {
+      cfg.plugins = {};
+    }
+    const existing = cfg.plugins['antigravity-account-pool'];
+    if (existing && typeof existing === 'object' && Object.prototype.hasOwnProperty.call(existing, 'enabled')) {
+      return false;
+    }
+    cfg.plugins['antigravity-account-pool'] = { ...(existing && typeof existing === 'object' ? existing : {}), enabled: true };
+    const tmp = `${cfgPath}.tmp.${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+    renameSync(tmp, cfgPath);
+    log('enabled antigravity-account-pool in ~/.gemini/config/config.json');
+    return true;
+  } catch (e) {
+    log(`config.json plugin check skipped: ${e?.message || e}`);
+    return false;
+  }
 }
 
 async function boot() {
   mkdirSync(DATA_DIR, { recursive: true });
-  state.pool = loadPool();
-  state.history = loadHistory();
-  state.proxyStore = loadProxyStore();
-  reloadTokenUsageIfChanged();
+  if (!IS_STANDALONE && HOST_APP !== 'mathmodel') {
+    ensurePluginEnabledInConfig();
+  }
+  reloadSharedStoresIfChanged();
   pruneProxyStore(state.proxyStore, state.pool.accounts.map((a) => a.id));
   log(`loaded pool: ${state.pool.accounts.length} accounts, activeId=${state.pool.activeId}, proxies=${state.proxyStore.proxies.length}`);
 
@@ -2410,6 +2981,7 @@ async function boot() {
   const warm = await warmTokenCache(state.pool.accounts);
   log(`dpapi cache warmed: ${warm.warmed}/${warm.total} in ${warm.ms}ms`);
   await backfillTokenMeta().catch(() => {});
+  await syncLiveCredentialExpiry().catch(() => {});
 
   try {
     const active = await currentActive();
@@ -2419,9 +2991,11 @@ async function boot() {
   }
 
   startPollLoop();
-  setTimeout(() => { poll().catch(() => {}); }, 1000);
-  const autoPatchTimer = setTimeout(() => { maybeAutoRepatchAfterUpdate().catch(() => {}); }, 5000);
-  autoPatchTimer.unref?.();
+  setTimeout(() => { poll().then(() => maybeAutoSwitch('poll')).catch(() => {}); }, 1000);
+  if (!isCompliantMode()) {
+    const autoPatchTimer = setTimeout(() => { maybeAutoRepatchAfterUpdate().catch(() => {}); }, 5000);
+    autoPatchTimer.unref?.();
+  }
 
   const relayPort = Number(process.env.ANTIGRAVITY_POOL_RELAY_PORT || 18090);
   const wantedUrl = `http://127.0.0.1:${relayPort}`;
@@ -2467,7 +3041,7 @@ async function boot() {
     }
     if (started) {
       state.relay = { ...started, active: isRelayActive() };
-      savePool(state.pool);
+      persistPool();
       writeRelayMarker(started);
       log(`relay started in-process on ${started.url} (antigravity using it: ${state.relay.active})`);
     } else {
@@ -2476,26 +3050,38 @@ async function boot() {
     }
   }
 
-  const app = new SidecarApp();
+  const app = IS_STANDALONE
+    ? new SidecarApp({ port: STANDALONE_PORT, buildId: STANDALONE_BUILD_ID, hostApp: HOST_APP })
+    : new SidecarApp();
   registerRoutes(app);
   const server = await app.run();
   const addr = server.address();
   state.sidecarPort = addr.port;
-  log(`sidecar listening on 127.0.0.1:${addr.port}`);
+  log(`${IS_STANDALONE ? 'standalone UI' : 'sidecar'} listening on 127.0.0.1:${addr.port} (hostApp=${HOST_APP})`);
 
   relaySyncIfRemote().catch(() => {});
 
-  try {
-    const runtime = {
+  if (IS_STANDALONE) {
+    writeStandaloneMarker(DATA_DIR, {
       pid: process.pid,
       port: addr.port,
-      token: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || null,
+      hostApp: HOST_APP,
+      buildId: STANDALONE_BUILD_ID,
       startedAt: state.startedAt,
-    };
-    writeFileSync(join(DATA_DIR, 'runtime.json'), JSON.stringify(runtime, null, 2), 'utf8');
-    log('runtime.json written');
-  } catch (e) {
-    log(`runtime.json write failed: ${e.message}`);
+    });
+  } else {
+    try {
+      const runtime = {
+        pid: process.pid,
+        port: addr.port,
+        token: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || null,
+        startedAt: state.startedAt,
+      };
+      writeFileSync(join(DATA_DIR, 'runtime.json'), JSON.stringify(runtime, null, 2), 'utf8');
+      log('runtime.json written');
+    } catch (e) {
+      log(`runtime.json write failed: ${e.message}`);
+    }
   }
 
   process.on('SIGTERM', () => { log('SIGTERM'); process.exit(0); });

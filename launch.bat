@@ -1,21 +1,20 @@
 @echo off
 rem ===========================================================================
-rem  Antigravity launcher - account pool hot switching
+rem  Antigravity launcher - hot-switch relay + local network proxy mode
 rem
-rem  Sets CLOUD_CODE_URL before starting Antigravity. The Electron shell passes
-rem  its environment to language_server.exe, which then sends every
-rem  v1internal:* request to the local relay instead of straight to Google.
-rem  The relay swaps the Authorization header per account, so switching accounts
-rem  never restarts Antigravity and never interrupts a running conversation.
+rem  Promotes any pending/staged local patches while Antigravity is closed,
+rem  ensures the local relay daemon (:18090) and network proxy (:24088 -> Mihomo)
+rem  are up, and launches Antigravity with CLOUD_CODE_URL + HTTP_PROXY flags.
 rem
 rem  ASCII-only on purpose: cmd renders UTF-8 source as mojibake under the
 rem  default codepage.
 rem
 rem  Usage:
 rem    launch.bat              start (closes a running instance)
-rem    launch.bat 18090        start with an explicit relay port
-rem    launch.bat --norelay    start without the relay (no hot switching)
+rem    launch.bat 18090        start with an explicit daemon port
+rem    launch.bat --norelay    start directly without the relay or local proxy
 rem    launch.bat --keep       start only if Antigravity is not already running
+rem    launch.bat --restore    restore official binaries before launching
 rem ===========================================================================
 
 setlocal EnableDelayedExpansion
@@ -23,6 +22,7 @@ setlocal EnableDelayedExpansion
 set "RELAY_PORT=18090"
 set "NO_RELAY=0"
 set "KEEP_RUNNING=0"
+set "RESTORE_OFFICIAL=0"
 
 :parse
 if "%~1"=="" goto parsed
@@ -33,6 +33,11 @@ if /i "%~1"=="--norelay" (
 )
 if /i "%~1"=="--keep" (
   set "KEEP_RUNNING=1"
+  shift
+  goto parse
+)
+if /i "%~1"=="--restore" (
+  set "RESTORE_OFFICIAL=1"
   shift
   goto parse
 )
@@ -85,6 +90,7 @@ if "%IS_RUNNING%"=="1" (
   )
   echo [.] closing running instance...
   taskkill /IM Antigravity.exe /F >nul 2>&1
+  taskkill /IM language_server.exe /F >nul 2>&1
   rem Give the language server a moment to release its port and keyring handle.
   ping -n 4 127.0.0.1 >nul
   set "STILL_RUNNING=0"
@@ -95,11 +101,32 @@ if "%IS_RUNNING%"=="1" (
     goto fail
   )
   echo [.] closed
+) else (
+  tasklist /FI "IMAGENAME eq language_server.exe" /NH 2>nul | findstr /I /C:"language_server.exe" >nul 2>&1
+  if not errorlevel 1 (
+    echo [.] closing lingering language_server.exe...
+    taskkill /IM language_server.exe /F >nul 2>&1
+    ping -n 2 127.0.0.1 >nul
+  )
 )
 
-if exist "%PLUGIN_DIR%\scripts\auto-patch.mjs" if exist "%NODE_EXE%" (
-  echo [.] checking post-update patches...
-  "%NODE_EXE%" "%PLUGIN_DIR%\scripts\auto-patch.mjs" --apply >NUL 2>&1
+if "%RESTORE_OFFICIAL%"=="1" (
+  if exist "%PLUGIN_DIR%\scripts\auto-patch.mjs" if exist "%NODE_EXE%" (
+    echo [.] restoring official unmodified Antigravity binaries...
+    "%NODE_EXE%" "%PLUGIN_DIR%\scripts\auto-patch.mjs" --restore
+    if errorlevel 1 (
+      echo [X] Failed to restore official binaries.
+      goto fail
+    )
+  )
+) else (
+  if exist "%PLUGIN_DIR%\scripts\auto-patch.mjs" if exist "%NODE_EXE%" (
+    echo [.] checking pending local patches...
+    "%NODE_EXE%" "%PLUGIN_DIR%\scripts\auto-patch.mjs" --apply-on-launch >nul 2>&1
+    if errorlevel 1 (
+      echo [!] pending patch check returned warning ^(see %DATA_DIR%\logs\autopatch.log^)
+    )
+  )
 )
 
 rem --------------------------------------------------------------- relay check
@@ -169,7 +196,8 @@ if not exist "%NODE_EXE%" (
   goto fail
 )
 
-rem Clear proxy env before spawning daemon so mihomo/relay never recurse into app proxy.
+rem Clear relay/proxy env before spawning daemon so mihomo/relay never recurse into themselves.
+set "CLOUD_CODE_URL="
 set "HTTP_PROXY="
 set "HTTPS_PROXY="
 set "ALL_PROXY="
@@ -214,12 +242,20 @@ echo [.] relay OK
 rem -------------------------------------------------------------------- launch
 :launch
 echo.
+set "CLOUD_CODE_URL="
 set "APP_PROXY_URL="
 set "PROXY_ARGS="
 if "%NO_RELAY%"=="0" (
   set "CLOUD_CODE_URL=%RELAY_URL%"
-  echo [.] CLOUD_CODE_URL=!CLOUD_CODE_URL!
-
+  if exist "%PLUGIN_DIR%\scripts\auto-patch.mjs" if exist "%NODE_EXE%" (
+    for /f "usebackq delims=" %%C in (`""%NODE_EXE%" "%PLUGIN_DIR%\scripts\auto-patch.mjs" --resolve-cloud-code-url --relay-port !RELAY_PORT!" 2^>nul`) do (
+      echo %%C| findstr /R "^http://127\.0\.0\.1:[0-9][0-9]*$" >nul 2>&1
+      if not errorlevel 1 if /i not "%%C"=="%RELAY_URL%" (
+        set "CLOUD_CODE_URL=%%C"
+      )
+    )
+  )
+  echo [.] Hot-switch relay CLOUD_CODE_URL=!CLOUD_CODE_URL!
   set "APP_PROXY_PORT=24088"
   if exist "%DATA_DIR%\relay.json" (
     for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$j = Get-Content -Raw -LiteralPath '%DATA_DIR%\relay.json' ^| ConvertFrom-Json; if ($j.appProxyPort) { $j.appProxyPort }" 2^>nul`) do (
@@ -240,19 +276,21 @@ if "%NO_RELAY%"=="0" (
     set "NO_PROXY=127.0.0.1,localhost,::1"
     set "no_proxy=127.0.0.1,localhost,::1"
     set "PROXY_ARGS=--proxy-server=!APP_PROXY_URL! --proxy-bypass-list=localhost;127.0.0.1;[::1]"
-    echo [.] App Proxy=!APP_PROXY_URL!
+    echo [.] Network Proxy=!APP_PROXY_URL!
   ) else (
-    echo [.] App Proxy not active on !APP_PROXY_CAND!
+    echo [.] Network Proxy not active on !APP_PROXY_CAND!
   )
 ) else (
-  echo [.] CLOUD_CODE_URL not set
+  set "CLOUD_CODE_URL="
+  echo [.] local network proxy and relay skipped ^(--norelay^), CLOUD_CODE_URL unset
 )
 
 echo [.] starting Antigravity...
 set "ELECTRON_RUN_AS_NODE="
 start "" "%EXE%" %PROXY_ARGS%
 
-rem Clear proxy env from launcher process so guardian respawns of relay-daemon never inherit it.
+rem Clear relay/proxy env from launcher process so guardian respawns of relay-daemon never inherit it.
+set "CLOUD_CODE_URL="
 set "HTTP_PROXY="
 set "HTTPS_PROXY="
 set "ALL_PROXY="
@@ -307,28 +345,22 @@ goto guard_loop
 echo.
 if "%NO_RELAY%"=="0" (
   echo ================================================
-  echo   Hot switching is ACTIVE
+  echo   Hot-Switch Relay ACTIVE
   echo ================================================
-  echo   Switching accounts in the panel only changes
-  echo   relay routing. Antigravity keeps running and
-  echo   the current conversation is never interrupted.
-  echo.
-  echo   The panel header should show a green  hot-switch
-  echo   badge. If it shows "needs restart", the env var
-  echo   did not reach the language server.
-  echo.
-  echo   Verify:
-  echo     findstr /C:"Overriding CloudCodeServerURL" "%%APPDATA%%\Antigravity\logs\language_server.log"
+  echo   CLOUD_CODE_URL : %RELAY_URL%
+  if defined APP_PROXY_URL (
+    echo   Network Proxy  : %APP_PROXY_URL%
+  ) else (
+    echo   Network Proxy  : direct ^(not active^)
+  )
+  echo   Antigravity launched with hot-switch relay enabled.
   echo.
   echo   Panel:  sidecar://antigravity-account-pool/pool/
 ) else (
   echo ================================================
-  echo   Started WITHOUT the relay
+  echo   Started directly ^(--norelay^)
   echo ================================================
-  echo   Account switching will use the fallback path:
-  echo   it writes the credential and restarts the
-  echo   language server, which interrupts a running turn
-  echo   ^(a resume is attempted afterwards^).
+  echo   Antigravity runs without hot-switch relay or the local proxy.
 )
 echo.
 

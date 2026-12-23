@@ -1,20 +1,23 @@
 /**
- * Windows Credential Manager I/O for the `gemini:antigravity` entry.
+ * Windows Credential Manager I/O for Antigravity OAuth credentials.
  *
- * Verified shape (Antigravity 2.0 hub 2.34.0, plain JSON — NOT an opaque
- * DPAPI blob):
+ * Antigravity 2.40.0+ / CLI 1.5.30+ (Unified Sign-In) stores credentials under
+ * `gemini:antigravity-unified` (User: `antigravity-unified`) when
+ * `~/.gemini/antigravity-unified-session` is active, while older builds use
+ * `gemini:antigravity` (User: `antigravity`). Both use plain JSON blobs:
  *
  *   {
  *     "token": {
  *       "access_token": "ya29...",
  *       "token_type": "Bearer",
  *       "refresh_token": "1//...",
- *       "expiry": "2026-11-24T19:32:39.6812533+08:00",
+ *       "expiry": "2026-12-13T13:41:47.2441918+08:00",
  *       "expires_in": 3599
  *     },
  *     "auth_method": "consumer",
+ *     "unified": true,
  *     "id_token_email": "user@gmail.com",
- *     "writer_id": "<40 char base64url>"
+ *     "writer_id": "<40+ char base64url>"
  *   }
  *
  * Read and write go through a PowerShell helper that P/Invokes CredReadW /
@@ -34,8 +37,13 @@ const SCRIPTS = join(__dirname, '..', '..', '..', 'scripts');
 const IS_WIN = process.platform === 'win32';
 const POSIX_CRED_FILE = join(homedir(), '.gemini', 'jetski-standalone-oauth-token');
 
-export const DEFAULT_TARGET = 'gemini:antigravity';
-export const DEFAULT_USER = 'antigravity';
+export const UNIFIED_TARGET = 'gemini:antigravity-unified';
+export const UNIFIED_USER = 'antigravity-unified';
+export const LEGACY_TARGET = 'gemini:antigravity';
+export const LEGACY_USER = 'antigravity';
+export const DEFAULT_TARGET = UNIFIED_TARGET;
+export const DEFAULT_USER = UNIFIED_USER;
+export const UNIFIED_SESSION_FLAG = join(homedir(), '.gemini', 'antigravity-unified-session');
 
 const PS = 'powershell.exe';
 const PS_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
@@ -57,24 +65,24 @@ function parseJsonSafe(raw) {
   }
 }
 
-/** Read the credential blob. Returns the parsed JSON plus metadata. */
-export function readCredential(target = DEFAULT_TARGET) {
-  if (!IS_WIN) {
-    if (!existsSync(POSIX_CRED_FILE)) {
-      throw new Error(`credential file not found: ${POSIX_CRED_FILE}`);
-    }
-    const raw = readFileSync(POSIX_CRED_FILE, 'utf8');
-    return {
-      target: POSIX_CRED_FILE,
-      type: 'file',
-      persist: 2,
-      userName: DEFAULT_USER,
-      blobSize: Buffer.byteLength(raw, 'utf8'),
-      blob: parseJsonSafe(raw),
-      blobRaw: raw,
-    };
-  }
+export function isUnifiedSessionActive() {
+  return existsSync(UNIFIED_SESSION_FLAG);
+}
 
+export function defaultUserForTarget(target) {
+  if (target === UNIFIED_TARGET) return UNIFIED_USER;
+  if (target === LEGACY_TARGET) return LEGACY_USER;
+  return UNIFIED_USER;
+}
+
+export function candidateTargets(explicitTarget = null) {
+  if (explicitTarget) return [explicitTarget];
+  return isUnifiedSessionActive()
+    ? [UNIFIED_TARGET, LEGACY_TARGET]
+    : [LEGACY_TARGET, UNIFIED_TARGET];
+}
+
+function readWindowsCredentialSingle(target) {
   const script = join(SCRIPTS, 'cred-read.ps1');
   if (!existsSync(script)) throw new Error(`missing helper: ${script}`);
   const out = psFile(script, ['-Target', target]);
@@ -88,7 +96,76 @@ export function readCredential(target = DEFAULT_TARGET) {
     blobSize: rec.blobSize,
     blob: parsed,
     blobRaw: rec.blobUtf8,
+    unified: rec.target === UNIFIED_TARGET || Boolean(parsed?.unified),
   };
+}
+
+/** Read the credential blob. Returns the parsed JSON plus metadata. */
+export function readCredential(target = null) {
+  if (!IS_WIN) {
+    const file = (target && target !== UNIFIED_TARGET && target !== LEGACY_TARGET)
+      ? target
+      : POSIX_CRED_FILE;
+    if (!existsSync(file)) {
+      throw new Error(`credential file not found: ${file}`);
+    }
+    const raw = readFileSync(file, 'utf8');
+    const parsed = parseJsonSafe(raw);
+    return {
+      target: file,
+      type: 'file',
+      persist: 2,
+      userName: parsed?.unified ? UNIFIED_USER : LEGACY_USER,
+      blobSize: Buffer.byteLength(raw, 'utf8'),
+      blob: parsed,
+      blobRaw: raw,
+      unified: Boolean(parsed?.unified) || isUnifiedSessionActive(),
+    };
+  }
+
+  let firstErr = null;
+  for (const cand of candidateTargets(target)) {
+    try {
+      return readWindowsCredentialSingle(cand);
+    } catch (e) {
+      if (!firstErr) firstErr = e;
+    }
+  }
+  throw firstErr || new Error('credential not found');
+}
+
+export function resolveWritableTarget({ target = null, userName = null } = {}) {
+  if (!IS_WIN) {
+    const resolvedTarget = (target && target !== UNIFIED_TARGET && target !== LEGACY_TARGET)
+      ? target
+      : POSIX_CRED_FILE;
+    return {
+      target: resolvedTarget,
+      userName: userName || (isUnifiedSessionActive() ? UNIFIED_USER : LEGACY_USER),
+      unified: isUnifiedSessionActive(),
+    };
+  }
+  if (target) {
+    return {
+      target,
+      userName: userName || defaultUserForTarget(target),
+      unified: target === UNIFIED_TARGET || isUnifiedSessionActive(),
+    };
+  }
+  if (isUnifiedSessionActive()) {
+    return { target: UNIFIED_TARGET, userName: userName || UNIFIED_USER, unified: true };
+  }
+  for (const cand of [LEGACY_TARGET, UNIFIED_TARGET]) {
+    try {
+      const rec = readWindowsCredentialSingle(cand);
+      return {
+        target: rec.target,
+        userName: userName || rec.userName || defaultUserForTarget(rec.target),
+        unified: Boolean(rec.unified),
+      };
+    } catch { /* probe next slot */ }
+  }
+  return { target: DEFAULT_TARGET, userName: userName || DEFAULT_USER, unified: true };
 }
 
 /**
@@ -99,56 +176,78 @@ export function readCredential(target = DEFAULT_TARGET) {
  * not merge, because a partial write would corrupt the entry.
  */
 export function writeCredential(payload, {
-  target = DEFAULT_TARGET,
-  userName = DEFAULT_USER,
+  target = null,
+  userName = null,
   persist = 2,
 } = {}) {
   const json = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const resolved = resolveWritableTarget({ target, userName });
   if (!IS_WIN) {
-    const dir = dirname(POSIX_CRED_FILE);
+    const dir = dirname(resolved.target);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${POSIX_CRED_FILE}.${process.pid}.tmp`;
+    const tmp = `${resolved.target}.${process.pid}.tmp`;
     writeFileSync(tmp, json, { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmp, POSIX_CRED_FILE);
-    try { chmodSync(POSIX_CRED_FILE, 0o600); } catch { /* ignore */ }
-    return { ok: true, output: `OK file ${POSIX_CRED_FILE} (${Buffer.byteLength(json, 'utf8')} bytes)` };
+    renameSync(tmp, resolved.target);
+    try { chmodSync(resolved.target, 0o600); } catch { /* ignore */ }
+    return {
+      ok: true,
+      target: resolved.target,
+      userName: resolved.userName,
+      output: `OK file ${resolved.target} (${Buffer.byteLength(json, 'utf8')} bytes)`,
+    };
   }
 
   const script = join(SCRIPTS, 'cred-write.ps1');
   if (!existsSync(script)) throw new Error(`missing helper: ${script}`);
   const out = psFile(script, [
-    '-Target', target,
-    '-UserName', userName,
+    '-Target', resolved.target,
+    '-UserName', resolved.userName,
     '-Persist', String(persist),
     '-BlobJson', json,
   ], 30000);
-  return { ok: /^OK\b/.test(out.trim()), output: out.trim() };
+  return {
+    ok: /^OK\b/.test(out.trim()),
+    target: resolved.target,
+    userName: resolved.userName,
+    output: out.trim(),
+  };
 }
 
 /** Delete the credential (used by rollback paths only). */
-export function deleteCredential(target = DEFAULT_TARGET) {
+export function deleteCredential(target = null) {
   if (!IS_WIN) {
-    if (existsSync(POSIX_CRED_FILE)) unlinkSync(POSIX_CRED_FILE);
-    return { ok: true, output: `OK removed ${POSIX_CRED_FILE}` };
+    const file = (target && target !== UNIFIED_TARGET && target !== LEGACY_TARGET)
+      ? target
+      : POSIX_CRED_FILE;
+    if (existsSync(file)) unlinkSync(file);
+    return { ok: true, output: `OK removed ${file}` };
   }
   const script = join(SCRIPTS, 'cred-delete.ps1');
   if (!existsSync(script)) throw new Error(`missing helper: ${script}`);
-  const out = psFile(script, ['-Target', target]);
-  return { ok: /^OK\b/.test(out.trim()), output: out.trim() };
+  const targets = candidateTargets(target);
+  const outputs = [];
+  for (const t of targets) {
+    const out = psFile(script, ['-Target', t]);
+    outputs.push(out.trim());
+    if (target) return { ok: /^OK\b/.test(out.trim()), output: out.trim() };
+  }
+  return { ok: outputs.every((o) => /^OK\b/.test(o)), output: outputs.join('; ') };
 }
 
 /** Back up the current blob to a timestamped file before mutating it. */
-export function backupCredential(dir, target = DEFAULT_TARGET) {
+export function backupCredential(dir, target = null) {
   const rec = readCredential(target);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const path = join(dir, `cred-${target.replace(/[^a-z0-9]+/gi, '_')}-${ts}.json`);
+  const resolvedTarget = rec.target || UNIFIED_TARGET;
+  const path = join(dir, `cred-${resolvedTarget.replace(/[^a-z0-9]+/gi, '_')}-${ts}.json`);
   writeFileSync(path, JSON.stringify({
     capturedAt: new Date().toISOString(),
-    target,
+    target: resolvedTarget,
     type: rec.type,
     persist: rec.persist,
     userName: rec.userName,
+    unified: Boolean(rec.unified),
     blob: rec.blobRaw,
   }, null, 2), 'utf8');
   return path;
@@ -178,6 +277,7 @@ export function buildCredentialPayload(token, {
   email,
   writerId = null,
   authMethod = 'consumer',
+  unified = null,
 } = {}) {
   const expiresIn = Number(token.expires_in ?? 3599);
   let expiry;
@@ -190,6 +290,7 @@ export function buildCredentialPayload(token, {
     expiry = toLocalRfc3339(new Date(base));
   }
 
+  const isUnified = unified === null ? isUnifiedSessionActive() : Boolean(unified);
   const payload = {
     token: {
       access_token: token.access_token,
@@ -200,6 +301,7 @@ export function buildCredentialPayload(token, {
     },
     auth_method: authMethod,
   };
+  if (isUnified) payload.unified = true;
   const mail = email || token.email || null;
   if (mail) payload.id_token_email = mail;
   if (writerId) payload.writer_id = writerId;
@@ -234,6 +336,7 @@ export function summarizeCredential(rec) {
     userName: rec.userName,
     persist: rec.persist,
     blobSize: rec.blobSize,
+    unified: Boolean(b.unified || rec.target === UNIFIED_TARGET),
     email: b.id_token_email ?? null,
     authMethod: b.auth_method ?? null,
     writerId: b.writer_id ? maskToken(b.writer_id) : null,
@@ -245,4 +348,4 @@ export function summarizeCredential(rec) {
   };
 }
 
-export const _internals = { SCOPE_FILE, psFile };
+export const _internals = { SCOPE_FILE, UNIFIED_SESSION_FLAG, POSIX_CRED_FILE, psFile, candidateTargets };

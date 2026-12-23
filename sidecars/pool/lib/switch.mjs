@@ -25,6 +25,10 @@ import {
   buildCredentialPayload,
   readScope,
   summarizeCredential,
+  resolveWritableTarget,
+  isUnifiedSessionActive,
+  defaultUserForTarget,
+  DEFAULT_TARGET,
 } from './cred.mjs';
 import {
   decodeToken,
@@ -88,10 +92,20 @@ export function antigravityRunning() {
 }
 
 /**
- * Read the account Antigravity currently believes it is logged in as.
- * Prefers the language server (authoritative) and falls back to the blob.
+ * Read the account currently configured for CLI / Antigravity.
+ * By default prefers the live Antigravity language server and falls back to
+ * Windows Credential Manager (`gemini:antigravity-unified` / `gemini:antigravity`);
+ * when `preferCredential` is true (e.g. MathModel / agy CLI), reads Credential Manager first.
  */
-export async function detectActiveAccount() {
+export async function detectActiveAccount({ preferCredential = false } = {}) {
+  if (preferCredential) {
+    try {
+      const rec = readCredential();
+      if (rec.blob?.id_token_email) {
+        return { ok: true, source: 'credentialBlob', email: rec.blob.id_token_email };
+      }
+    } catch { /* ignore */ }
+  }
   const ep = await getLiveEndpoint({ force: true });
   if (ep) {
     const us = await getUserStatus(ep);
@@ -99,12 +113,14 @@ export async function detectActiveAccount() {
       return { ok: true, source: 'languageServer', email: us.email, name: us.name, plan: us.plan };
     }
   }
-  try {
-    const rec = readCredential();
-    if (rec.blob?.id_token_email) {
-      return { ok: true, source: 'credentialBlob', email: rec.blob.id_token_email };
-    }
-  } catch { /* ignore */ }
+  if (!preferCredential) {
+    try {
+      const rec = readCredential();
+      if (rec.blob?.id_token_email) {
+        return { ok: true, source: 'credentialBlob', email: rec.blob.id_token_email };
+      }
+    } catch { /* ignore */ }
+  }
   return { ok: false, email: null, source: null };
 }
 
@@ -115,28 +131,33 @@ async function freshToken(account, log, proxyUrl = null) {
 
   const now = Math.floor(Date.now() / 1000);
   const exp = Number(token.expiry_timestamp || 0);
-  // 120 s safety margin.
-  if (token.access_token && exp && exp - now > 120) {
-    return token;
+  // 600 s (10 min) safety margin so written credentials always stay warm.
+  if (token.access_token && exp && exp - now > 600) {
+    return { token, refreshed: false };
   }
 
   log(`refreshing access token for ${account.email}`);
   const ref = await refreshAccessToken(token.refresh_token, token.oauth_client_key, { proxyUrl });
   if (!ref.ok) throw new Error(`refresh failed: ${ref.error}`);
   return {
-    ...token,
-    access_token: ref.access_token,
-    expires_in: ref.expires_in,
-    expiry_timestamp: now + (ref.expires_in ?? 3599),
-    id_token: ref.id_token ?? token.id_token,
+    token: {
+      ...token,
+      access_token: ref.access_token,
+      expires_in: ref.expires_in,
+      expiry_timestamp: now + (ref.expires_in ?? 3599),
+      id_token: ref.id_token ?? token.id_token,
+    },
+    refreshed: true,
   };
 }
 
 /**
  * Perform a switch.
  *
- * options.level: 'auto' (default) | 'hot' | 'soft' | 'restart'
+ * options.level: 'auto' (default) | 'soft-or-cred' | 'cred-only' | 'hot' | 'soft' | 'restart'
  * options.keepBackup: keep the backup file after success (default true)
+ * options.skipBusyLs: in 'soft-or-cred', keep IDE turn undisturbed when LS is busy
+ * options.allowCredOnlyFallback: succeed as 'cred-only' after readback if soft reload fails
  *
  * Returns a structured result; never throws for expected failure modes.
  */
@@ -152,6 +173,8 @@ export async function switchAccount(account, options = {}, log = () => {}) {
     backupPath: null,
     verification: null,
     session: null,        // continuity snapshot + resume outcome
+    refreshedToken: null,
+    tokenExpiryTimestamp: null,
   };
 
   if (!account) {
@@ -167,7 +190,10 @@ export async function switchAccount(account, options = {}, log = () => {}) {
   // ---- 0. preflight: capture current state + back up the blob
   let token;
   try {
-    token = await freshToken(account, log, options.proxyUrl ?? null);
+    const fresh = await freshToken(account, log, options.proxyUrl ?? null);
+    token = fresh.token;
+    result.refreshedToken = fresh.refreshed ? token : null;
+    result.tokenExpiryTimestamp = token.expiry_timestamp ?? null;
     step('token', true, `access token ready (expires ${new Date((token.expiry_timestamp || 0) * 1000).toISOString()})`);
   } catch (e) {
     step('token', false, e.message);
@@ -175,12 +201,9 @@ export async function switchAccount(account, options = {}, log = () => {}) {
     return result;
   }
 
-  // Capture the conversation BEFORE anything is disturbed. `hot` does not
-  // restart the server, so a capture is only strictly needed for the restart
-  // levels — but taking it up front keeps the code path uniform and costs one
-  // local RPC.
+  // Capture the conversation BEFORE anything is disturbed (skipped for cred-only).
   let snapshot = null;
-  if (options.captureSession !== false) {
+  if (options.captureSession !== false && level !== 'cred-only') {
     try {
       snapshot = await captureSession({
         preferredCascadeId: options.cascadeId ?? null,
@@ -197,17 +220,12 @@ export async function switchAccount(account, options = {}, log = () => {}) {
     }
   }
 
-  const before = await detectActiveAccount();
+  const before = await detectActiveAccount({ preferCredential: level === 'cred-only' });
   log(`current account before switch: ${before.email ?? 'unknown'} (${before.source ?? 'n/a'})`);
 
   // ---- 0b. let the current turn finish if we can afford to wait
-  //
-  // Replaying an interrupted turn works, but it is lossier than never cutting
-  // it. Wait for the agent loop to go idle first. The caller controls how long
-  // to wait: a manual switch can wait generously, while an emergency switch on
-  // a hard 429 should not.
   const idleWaitMs = options.idleWaitMs ?? 0;
-  if (idleWaitMs > 0) {
+  if (idleWaitMs > 0 && level !== 'cred-only') {
     const idle = await waitForIdle({ maxWaitMs: idleWaitMs }, log);
     step('session.idle', idle.idle,
       idle.idle ? 'nothing running'
@@ -225,20 +243,31 @@ export async function switchAccount(account, options = {}, log = () => {}) {
     return result;
   }
 
-  let previousBlob = null;
+  let previousRec = null;
   try {
-    previousBlob = readCredential().blob;
+    previousRec = readCredential();
   } catch { /* first-ever switch */ }
+  const previousBlob = previousRec?.blob ?? null;
+  const writeTarget = isUnifiedSessionActive()
+    ? resolveWritableTarget()
+    : resolveWritableTarget({
+        target: previousRec?.target ?? null,
+        userName: previousRec?.userName ?? null,
+      });
 
   // ---- 1. write the new blob
   const payload = buildCredentialPayload(token, {
     email: account.email,
     writerId: previousBlob?.writer_id ?? null,
     authMethod: previousBlob?.auth_method || 'consumer',
+    unified: writeTarget.unified,
   });
 
   try {
-    const w = writeCredential(payload);
+    const w = writeCredential(payload, {
+      target: writeTarget.target,
+      userName: writeTarget.userName,
+    });
     if (!w.ok) throw new Error(w.output);
     step('write', true, `${w.output}`);
   } catch (e) {
@@ -249,7 +278,7 @@ export async function switchAccount(account, options = {}, log = () => {}) {
 
   // Read back immediately: catches a malformed write before we disturb the app.
   try {
-    const rec = readCredential();
+    const rec = readCredential(writeTarget.target);
     const summary = summarizeCredential(rec);
     if (summary.email !== account.email) {
       throw new Error(`readback email mismatch: ${summary.email} != ${account.email}`);
@@ -272,6 +301,77 @@ export async function switchAccount(account, options = {}, log = () => {}) {
   const levels = level === 'auto' ? (IS_WIN ? ['soft', 'restart'] : ['soft']) : [level];
 
   for (const lvl of levels) {
+    if (lvl === 'cred-only') {
+      result.usedLevel = 'cred-only';
+      result.verification = {
+        ok: true,
+        email: account.email,
+        detail: 'credential written and verified',
+      };
+      result.ok = true;
+      step('cred-only', true, 'credential blob active for agy CLI / next launch');
+      break;
+    }
+
+    if (lvl === 'soft-or-cred') {
+      const ep = await getLiveEndpoint({ force: true });
+      if (!ep) {
+        result.usedLevel = 'cred-only';
+        result.verification = {
+          ok: true,
+          email: account.email,
+          detail: 'no live language server; credential written and verified',
+        };
+        result.ok = true;
+        step('soft-or-cred', true, 'no live language server; credential ready for agy CLI / next launch');
+        break;
+      }
+
+      if (options.skipBusyLs === true) {
+        try {
+          const idle = await waitForIdle({ maxWaitMs: 0 }, log);
+          if (!idle.idle) {
+            result.usedLevel = 'cred-only';
+            result.verification = {
+              ok: true,
+              email: account.email,
+              detail: 'language server busy; credential updated without interrupting IDE',
+            };
+            result.ok = true;
+            step('soft-or-cred', true, 'language server busy; credential updated without interrupting IDE');
+            break;
+          }
+        } catch { /* proceed to soft restart check */ }
+      }
+
+      const oldPort = ep.httpPort;
+      const r = await restartLanguageServer(ep);
+      step('soft.restart', r.ok, r.ok ? 'accepted' : `http ${r.status}`);
+      if (r.ok) {
+        const verified = await verifySwitch(account.email, 30000, { ignorePort: oldPort });
+        step('soft.verify', verified.ok, verified.detail);
+        if (verified.ok) {
+          result.usedLevel = 'soft';
+          result.verification = verified;
+          result.ok = true;
+          break;
+        }
+      }
+
+      if (options.allowCredOnlyFallback === true) {
+        result.usedLevel = 'cred-only';
+        result.verification = {
+          ok: true,
+          email: account.email,
+          detail: 'soft language server reload skipped/unconfirmed; credential written for agy CLI',
+        };
+        result.ok = true;
+        step('soft-or-cred.fallback', true, 'credential verified for agy CLI');
+        break;
+      }
+      continue;
+    }
+
     if (lvl === 'hot') {
       const ep = await getLiveEndpoint({ force: true });
       if (!ep) {
@@ -297,6 +397,17 @@ export async function switchAccount(account, options = {}, log = () => {}) {
       const ep = await getLiveEndpoint({ force: true });
       if (!ep) {
         step('soft', false, 'no live language server');
+        if (level === 'auto' && !antigravityRunning()) {
+          result.usedLevel = 'cred-only';
+          result.verification = {
+            ok: true,
+            email: account.email,
+            detail: 'Antigravity not running; credential written and verified',
+          };
+          result.ok = true;
+          step('cred-only', true, 'Antigravity not running; credential written without launching IDE');
+          break;
+        }
         continue;
       }
       const oldPort = ep.httpPort;
@@ -337,7 +448,10 @@ export async function switchAccount(account, options = {}, log = () => {}) {
       // Re-write after the app is down: the app may flush its own copy of the
       // old credential on shutdown.
       try {
-        writeCredential(payload);
+        writeCredential(payload, {
+          target: writeTarget.target,
+          userName: writeTarget.userName,
+        });
         step('restart.rewrite', true, 'credential re-applied after shutdown');
       } catch (e) {
         step('restart.rewrite', false, e.message);
@@ -387,7 +501,7 @@ export async function switchAccount(account, options = {}, log = () => {}) {
   //
   // A failed resume must not fail the switch: the account did change, and the
   // user can still hit "continue". Report it separately.
-  if (result.ok && snapshot?.ok && result.usedLevel !== 'hot' && options.resumeSession !== false) {
+  if (result.ok && snapshot?.ok && result.usedLevel !== 'hot' && result.usedLevel !== 'cred-only' && options.resumeSession !== false) {
     try {
       const resume = await resumeSession(snapshot, {
         messageText: options.resumeMessage ?? null,
@@ -448,9 +562,10 @@ export function restoreBackup(backupPath) {
     return { ok: false, error: 'backup file missing' };
   }
   const rec = JSON.parse(readFileSync(backupPath, 'utf8'));
+  const target = rec.target || DEFAULT_TARGET;
   const w = writeCredential(rec.blob, {
-    target: rec.target || 'gemini:antigravity',
-    userName: rec.userName || 'antigravity',
+    target,
+    userName: rec.userName || defaultUserForTarget(target),
     persist: rec.persist ?? 2,
   });
   return { ok: w.ok, output: w.output };

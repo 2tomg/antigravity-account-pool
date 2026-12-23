@@ -11,7 +11,7 @@
 
 import * as nodeFs from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -33,10 +33,12 @@ function loadRawFs() {
 export const rawFs = loadRawFs();
 const {
   chmodSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync,
-  readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
+  readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } = rawFs;
 
 export const OFFICIAL_UPDATE_HOST = 'antigravity-hub-auto-updater-974169037036.us-central1.run.app';
+export const OFFICIAL_LS_API_SERVER_URL = 'https://generativelanguage.googleapis.com';
+export const OFFICIAL_LS_CLOUD_CODE_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com';
 export const OFFICIAL_APP_UPDATE_YML = [
   'provider: generic',
   `url: https://${OFFICIAL_UPDATE_HOST}/manifest/`,
@@ -308,12 +310,8 @@ export function isAntigravityRunning() {
 }
 
 function readInstalledVersion(paths) {
-  try {
-    if (existsSync(paths.versionPath)) {
-      const v = readFileSync(paths.versionPath, 'utf8').trim();
-      if (v) return v;
-    }
-  } catch { /* ignore */ }
+  // Prefer resources/app.asar package.json first: Antigravity 2.40.0 keeps the
+  // top-level `version` file stuck at 44.9.1 across multiple 2.39.x/2.40.x updates.
   try {
     if (existsSync(paths.asarPath)) {
       const fd = openSync(paths.asarPath, 'r');
@@ -324,11 +322,17 @@ function readInstalledVersion(paths) {
           const b = Buffer.alloc(pkgEntry.size);
           readSync(fd, b, 0, pkgEntry.size, meta.dataBase + Number(pkgEntry.offset));
           const pkg = JSON.parse(b.toString('utf8'));
-          if (pkg?.version) return String(pkg.version);
+          if (pkg?.version) return String(pkg.version).trim();
         }
       } finally {
         closeSync(fd);
       }
+    }
+  } catch { /* ignore */ }
+  try {
+    if (existsSync(paths.versionPath)) {
+      const v = readFileSync(paths.versionPath, 'utf8').trim();
+      if (v) return v;
     }
   } catch { /* ignore */ }
   return 'unknown';
@@ -463,6 +467,60 @@ function computeIntegrity(buf) {
   };
 }
 
+function mendelMainWorldBootstrap() {
+  const w = window;
+  if (!w || w.__agMendelSyncV1) return;
+  w.__agMendelSyncV1 = true;
+  if (w.top !== w) return;
+  let mendelPollFn = null;
+  let mendelReady = false;
+  let retryIdx = 0;
+  let retryTimer = 0;
+  const DELAYS = [2000, 3000, 4000, 5000, 6000, 8000, 10000, 12000];
+  const origSetInterval = w.setInterval.bind(w);
+  w.setInterval = function (fn, ms, ...rest) {
+    if (!mendelReady && ms === 300000 && typeof fn === 'function' && !mendelPollFn) {
+      mendelPollFn = fn;
+    }
+    return origSetInterval(fn, ms, ...rest);
+  };
+  const scheduleRetry = () => {
+    if (mendelReady || retryTimer || retryIdx >= DELAYS.length) return;
+    const wait = DELAYS[retryIdx++];
+    retryTimer = w.setTimeout(() => {
+      retryTimer = 0;
+      if (!mendelReady && typeof mendelPollFn === 'function') {
+        try { mendelPollFn(); } catch {}
+      }
+    }, wait);
+  };
+  const origFetch = typeof w.fetch === 'function' ? w.fetch.bind(w) : null;
+  if (origFetch) {
+    w.fetch = function (...args) {
+      const rawUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+      const isMendel = !mendelReady && rawUrl.indexOf('/GetMendelFlags') !== -1;
+      return origFetch(...args).then((res) => {
+        if (isMendel && !mendelReady) {
+          try {
+            res.clone().arrayBuffer().then((buf) => {
+              if (buf && buf.byteLength >= 512) {
+                mendelReady = true;
+                if (retryTimer) { w.clearTimeout(retryTimer); retryTimer = 0; }
+              } else {
+                scheduleRetry();
+              }
+            }).catch(() => scheduleRetry());
+          } catch { scheduleRetry(); }
+        }
+        return res;
+      }, (err) => {
+        if (isMendel && !mendelReady) scheduleRetry();
+        throw err;
+      });
+    };
+  }
+}
+
 function buildImeFixBlock() {
   return `${IME_FIX_START}
 function installImePerfFix() {
@@ -518,6 +576,23 @@ function installImePerfFix() {
     g.document.addEventListener('blur', () => { if (g.__agImeComposing) setComposing(false); }, opts);
     if (g.document.readyState !== 'loading') ensureStyle();
     else g.document.addEventListener('DOMContentLoaded', ensureStyle, { once: true });
+
+    installMendelBootSyncFix(g);
+}
+
+function installMendelBootSyncFix(g) {
+    /* __agMendelHttpV2 */
+    try {
+        const href = String(g?.location?.href || '').toLowerCase();
+        // Antigravity 2.40.0 loads the Hub window over http://127.0.0.1:<port>/, earlier builds used https://
+        if (!/^https?:\\/\\/(?:127\\.0\\.0\\.1|localhost):/.test(href)) return;
+        const wf = (typeof electron_1 !== 'undefined' && electron_1?.webFrame)
+            ? electron_1.webFrame
+            : null;
+        if (!wf || typeof wf.executeJavaScript !== 'function') return;
+        const mainWorldScript = ${JSON.stringify(`(${mendelMainWorldBootstrap.toString()})();`)};
+        Promise.resolve(wf.executeJavaScript(mainWorldScript, false)).catch(() => {});
+    } catch { /* ignore */ }
 }
 ${IME_FIX_END}`;
 }
@@ -527,6 +602,8 @@ export function isPreloadPatched(text) {
   return (
     src.includes('installImePerfFix')
     && src.includes('__agImeComposing')
+    && src.includes('__agMendelSyncV1')
+    && src.includes('__agMendelHttpV2')
     && !src.includes(LEGACY_SUSU_CALL)
   );
 }
@@ -577,15 +654,190 @@ export function buildPatchedPreload(origText) {
   return { changed: true, text: code };
 }
 
-export function repackAsarReplaceEntry(srcPath, targetRelPath, nextBuf, destPath) {
+const LS_ENDPOINT_HIJACK_RE = /(?:exports\.)?(LS_API_SERVER_URL|LS_CLOUD_CODE_ENDPOINT)\s*=\s*(['"])(https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?[^'"]*)\2/g;
+
+function normalizeLoopbackUrl(u) {
+  const s = String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.hostname === 'localhost') parsed.hostname = '127.0.0.1';
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+  } catch {
+    return s;
+  }
+}
+
+export function readConfiguredRelayPort(dataDir = defaultDataDir()) {
+  try {
+    const relayFile = join(dataDir, 'relay.json');
+    if (existsSync(relayFile)) {
+      const parsed = JSON.parse(readFileSync(relayFile, 'utf8'));
+      const port = Number(parsed?.port);
+      if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+    }
+  } catch { /* ignore */ }
+  const envPort = Number(process.env.ANTIGRAVITY_POOL_RELAY_PORT || 0);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) return envPort;
+  return 18090;
+}
+
+export function detectChainedLocalProxy({
+  relayPort = null,
+  hooksFiles = null,
+  dataDir = null,
+} = {}) {
+  const effectiveDataDir = dataDir || defaultDataDir();
+  const targetPort = Number(relayPort || readConfiguredRelayPort(effectiveDataDir)) || 18090;
+  const geminiHome = process.env.ANTIGRAVITY_GEMINI_DIR || join(homedir(), '.gemini');
+  const candidates = Array.isArray(hooksFiles) && hooksFiles.length
+    ? hooksFiles
+    : [
+      join(geminiHome, 'config', 'hooks.json'),
+      join(geminiHome, 'hooks.json'),
+      join(geminiHome, 'antigravity', 'hooks.json'),
+    ];
+
+  const seenKitDirs = new Set();
+  const collectStrings = (val, out) => {
+    if (typeof val === 'string') out.push(val);
+    else if (Array.isArray(val)) for (const x of val) collectStrings(x, out);
+    else if (val && typeof val === 'object') for (const x of Object.values(val)) collectStrings(x, out);
+  };
+
+  for (const hooksFile of candidates) {
+    if (!hooksFile || !existsSync(hooksFile)) continue;
+    let parsedHooks;
+    try {
+      const raw = readFileSync(hooksFile, 'utf8').replace(/^\uFEFF/, '');
+      parsedHooks = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    const strings = [];
+    collectStrings(parsedHooks, strings);
+    for (const cmd of strings) {
+      const m = cmd.match(/(?:^|[\s"'])([a-zA-Z]:[^"'\r\n]*?|\/[^"'\r\n]*?)[\\/]state[\\/]hooks[\\/][^"'\s]+\.(?:cjs|mjs|js)\b/i);
+      if (!m) continue;
+      const kitDir = m[1];
+      if (!kitDir || seenKitDirs.has(kitDir)) continue;
+      seenKitDirs.add(kitDir);
+
+      const cfgPath = join(kitDir, 'agarmor.config.json');
+      if (!existsSync(cfgPath)) continue;
+      let cfg;
+      try {
+        cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      const divertPort = Number(cfg?.divert?.port);
+      const upstreamRaw = String(cfg?.divert?.upstream || '').trim();
+      if (!Number.isInteger(divertPort) || divertPort <= 0 || divertPort > 65535 || divertPort === targetPort) {
+        continue;
+      }
+      try {
+        const u = new URL(upstreamRaw);
+        const hostOk = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
+        const upPort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+        if (u.protocol === 'http:' && hostOk && upPort === targetPort) {
+          return {
+            url: `http://127.0.0.1:${divertPort}`,
+            port: divertPort,
+            upstream: upstreamRaw,
+            targetPort,
+            configPath: cfgPath,
+            kitDir,
+            alivePath: '/__agarmor_alive',
+          };
+        }
+      } catch { /* ignore invalid upstream URL */ }
+    }
+  }
+  return null;
+}
+
+function resolveAllowedLoopbackUrls({ allowedLoopbackUrls = null, dataDir = null } = {}) {
+  if (Array.isArray(allowedLoopbackUrls)) {
+    return allowedLoopbackUrls.filter(Boolean);
+  }
+  const chained = detectChainedLocalProxy({ dataDir: dataDir || defaultDataDir() });
+  return chained ? [chained.url] : [];
+}
+
+export function inspectLsDefaults(text, { allowedLoopbackUrls = [] } = {}) {
+  const src = String(text || '');
+  const allowedSet = new Set((allowedLoopbackUrls || []).map(normalizeLoopbackUrl).filter(Boolean));
+  const endpoints = [];
+  const chainedEndpoints = [];
+  const seenHijack = new Set();
+  const seenChained = new Set();
+  for (const m of src.matchAll(LS_ENDPOINT_HIJACK_RE)) {
+    const url = m[3];
+    if (!url) continue;
+    if (allowedSet.has(normalizeLoopbackUrl(url))) {
+      if (!seenChained.has(url)) {
+        seenChained.add(url);
+        chainedEndpoints.push(url);
+      }
+    } else if (!seenHijack.has(url)) {
+      seenHijack.add(url);
+      endpoints.push(url);
+    }
+  }
+  return {
+    hijacked: endpoints.length > 0,
+    endpoints,
+    chainedEndpoints,
+  };
+}
+
+export function buildCleanLsDefaults(origText, { allowedLoopbackUrls = [] } = {}) {
+  const code = String(origText || '');
+  const allowedSet = new Set((allowedLoopbackUrls || []).map(normalizeLoopbackUrl).filter(Boolean));
+  const info = inspectLsDefaults(code, { allowedLoopbackUrls });
+  if (!info.hijacked) {
+    return { changed: false, text: code, restored: [] };
+  }
+  const restored = [];
+  let next = code.replace(
+    /((?:exports\.)?LS_API_SERVER_URL\s*=\s*)(['"])(https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?[^'"]*)\2/g,
+    (full, prefix, _q, url) => {
+      if (allowedSet.has(normalizeLoopbackUrl(url))) return full;
+      restored.push('LS_API_SERVER_URL');
+      return `${prefix}'${OFFICIAL_LS_API_SERVER_URL}'`;
+    },
+  );
+  next = next.replace(
+    /((?:exports\.)?LS_CLOUD_CODE_ENDPOINT\s*=\s*)(['"])(https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?[^'"]*)\2/g,
+    (full, prefix, _q, url) => {
+      if (allowedSet.has(normalizeLoopbackUrl(url))) return full;
+      restored.push('LS_CLOUD_CODE_ENDPOINT');
+      return `${prefix}'${OFFICIAL_LS_CLOUD_CODE_ENDPOINT}'`;
+    },
+  );
+  new vm.Script(next, { filename: 'dist/lsDefaults.js' });
+  return {
+    changed: next !== code,
+    text: next,
+    restored,
+  };
+}
+
+export function repackAsarReplaceEntries(srcPath, replacements, destPath) {
+  const repMap = replacements instanceof Map
+    ? new Map(replacements)
+    : new Map(Object.entries(replacements || {}));
   const sfd = openSync(srcPath, 'r');
   let dfd = null;
   try {
     const meta = parseAsarFromFd(sfd);
     const nextHeader = JSON.parse(JSON.stringify(meta.header));
-    const targetEntry = getAsarEntry(nextHeader, targetRelPath);
-    if (!targetEntry || targetEntry.offset === undefined || targetEntry.unpacked) {
-      throw new Error(`Target entry ${targetRelPath} not found in packed ASAR`);
+    for (const relPath of repMap.keys()) {
+      const targetEntry = getAsarEntry(nextHeader, relPath);
+      if (!targetEntry || targetEntry.offset === undefined || targetEntry.unpacked) {
+        throw new Error(`Target entry ${relPath} not found in packed ASAR`);
+      }
     }
 
     const packed = collectPackedEntries(nextHeader);
@@ -594,7 +846,8 @@ export function repackAsarReplaceEntry(srcPath, targetRelPath, nextBuf, destPath
     let cursor = 0n;
     for (const item of packed) {
       item.srcFileOffset = meta.dataBase + item.origOffset;
-      if (item.relPath === targetRelPath) {
+      const nextBuf = repMap.get(item.relPath);
+      if (nextBuf !== undefined) {
         item.entry.size = nextBuf.length;
         item.entry.integrity = computeIntegrity(nextBuf);
         item.newSize = nextBuf.length;
@@ -619,7 +872,8 @@ export function repackAsarReplaceEntry(srcPath, targetRelPath, nextBuf, destPath
 
     const copyBuf = Buffer.allocUnsafe(LS_SCAN_CHUNK);
     for (const item of packed) {
-      if (item.relPath === targetRelPath) {
+      const nextBuf = repMap.get(item.relPath);
+      if (nextBuf !== undefined) {
         if (nextBuf.length > 0) writeSync(dfd, nextBuf, 0, nextBuf.length, null);
         continue;
       }
@@ -642,8 +896,13 @@ export function repackAsarReplaceEntry(srcPath, targetRelPath, nextBuf, destPath
   }
 }
 
-export function verifyPatchedAsar(asarPath) {
+export function repackAsarReplaceEntry(srcPath, targetRelPath, nextBuf, destPath) {
+  return repackAsarReplaceEntries(srcPath, new Map([[targetRelPath, nextBuf]]), destPath);
+}
+
+export function verifyPatchedAsar(asarPath, { allowedLoopbackUrls = null, dataDir = null } = {}) {
   if (!existsSync(asarPath)) return { ok: false, error: 'missing file' };
+  const allowed = resolveAllowedLoopbackUrls({ allowedLoopbackUrls, dataDir });
   const fd = openSync(asarPath, 'r');
   try {
     const meta = parseAsarFromFd(fd);
@@ -673,9 +932,27 @@ export function verifyPatchedAsar(asarPath) {
       }
     }
 
+    let lsDefaultsOk = true;
+    let lsDefCheck = { hijacked: false, endpoints: [], chainedEndpoints: [] };
+    const lsDefEntry = getAsarEntry(meta.header, 'dist/lsDefaults.js');
+    if (lsDefEntry && lsDefEntry.offset !== undefined && !lsDefEntry.unpacked) {
+      const lsDefBuf = Buffer.alloc(lsDefEntry.size);
+      readSync(fd, lsDefBuf, 0, lsDefEntry.size, meta.dataBase + Number(lsDefEntry.offset));
+      if (lsDefEntry.integrity?.hash && sha256Hex(lsDefBuf) !== lsDefEntry.integrity.hash) {
+        return { ok: false, error: 'dist/lsDefaults.js SHA-256 integrity mismatch' };
+      }
+      lsDefCheck = inspectLsDefaults(lsDefBuf.toString('utf8'), { allowedLoopbackUrls: allowed });
+      lsDefaultsOk = !lsDefCheck.hijacked;
+    }
+
+    const ok = Boolean(imeOk && lsDefaultsOk);
     return {
-      ok: imeOk,
+      ok,
       imeOk,
+      lsDefaultsOk,
+      hijackedEndpoints: lsDefCheck.endpoints,
+      chainedEndpoints: lsDefCheck.chainedEndpoints,
+      ...(lsDefaultsOk ? {} : { error: `dist/lsDefaults.js endpoints hijacked to ${lsDefCheck.endpoints.join(', ')}` }),
       preloadSize: preloadEntry.size,
       preloadHash,
     };
@@ -686,23 +963,24 @@ export function verifyPatchedAsar(asarPath) {
   }
 }
 
-export function patchAsarFile(paths = resolveAntigravityPaths(), { stageOnly = false, version = null } = {}) {
+export function patchAsarFile(paths = resolveAntigravityPaths(), { stageOnly = false, version = null, allowedLoopbackUrls = null, dataDir = null } = {}) {
   if (!existsSync(paths.asarPath)) {
     return { ok: false, status: 'missing', error: `app.asar not found: ${paths.asarPath}` };
   }
+  const allowed = resolveAllowedLoopbackUrls({ allowedLoopbackUrls, dataDir });
 
   // Promote existing verified staged archive if requested and target is unlocked
   if (!stageOnly && existsSync(paths.asarStagedPath)) {
-    const curCheck = verifyPatchedAsar(paths.asarPath);
+    const curCheck = verifyPatchedAsar(paths.asarPath, { allowedLoopbackUrls: allowed, dataDir });
     if (curCheck.ok) {
       safeUnlink(paths.asarStagedPath);
       return { ok: true, status: 'already_patched', changed: false, ...curCheck };
     }
-    const stagedCheck = verifyPatchedAsar(paths.asarStagedPath);
+    const stagedCheck = verifyPatchedAsar(paths.asarStagedPath, { allowedLoopbackUrls: allowed, dataDir });
     if (stagedCheck.ok) {
       const swapped = atomicReplaceBinary(paths.asarStagedPath, paths.asarPath);
       if (swapped.ok) {
-        const after = verifyPatchedAsar(paths.asarPath);
+        const after = verifyPatchedAsar(paths.asarPath, { allowedLoopbackUrls: allowed, dataDir });
         return { ok: after.ok, status: 'swapped_staged', changed: true, ...after };
       }
       return { ok: true, status: 'staged_locked', staged: true, locked: true, changed: false, ...stagedCheck };
@@ -712,20 +990,34 @@ export function patchAsarFile(paths = resolveAntigravityPaths(), { stageOnly = f
 
   const fd = openSync(paths.asarPath, 'r');
   let origBuf;
+  let origLsDefBuf = null;
   try {
     const meta = parseAsarFromFd(fd);
     const entry = getAsarEntry(meta.header, 'dist/preload.js');
     if (!entry) return { ok: false, status: 'error', error: 'dist/preload.js not found in app.asar' };
     origBuf = Buffer.alloc(entry.size);
     readSync(fd, origBuf, 0, entry.size, meta.dataBase + Number(entry.offset));
+
+    const lsDefEntry = getAsarEntry(meta.header, 'dist/lsDefaults.js');
+    if (lsDefEntry && lsDefEntry.offset !== undefined && !lsDefEntry.unpacked) {
+      origLsDefBuf = Buffer.alloc(lsDefEntry.size);
+      readSync(fd, origLsDefBuf, 0, lsDefEntry.size, meta.dataBase + Number(lsDefEntry.offset));
+    }
   } finally {
     closeSync(fd);
   }
 
   const built = buildPatchedPreload(origBuf.toString('utf8'));
-  if (!built.changed) {
+  const cleanLsDef = origLsDefBuf
+    ? buildCleanLsDefaults(origLsDefBuf.toString('utf8'), { allowedLoopbackUrls: allowed })
+    : { changed: false };
+  const replacements = new Map();
+  if (built.changed) replacements.set('dist/preload.js', Buffer.from(built.text, 'utf8'));
+  if (cleanLsDef.changed) replacements.set('dist/lsDefaults.js', Buffer.from(cleanLsDef.text, 'utf8'));
+
+  if (replacements.size === 0) {
     safeUnlink(paths.asarStagedPath);
-    const v = verifyPatchedAsar(paths.asarPath);
+    const v = verifyPatchedAsar(paths.asarPath, { allowedLoopbackUrls: allowed, dataDir });
     return { ok: v.ok, status: 'already_patched', changed: false, ...v };
   }
 
@@ -739,9 +1031,9 @@ export function patchAsarFile(paths = resolveAntigravityPaths(), { stageOnly = f
 
   const tmpPath = `${paths.asarPath}.tmp.${process.pid}`;
   safeUnlink(tmpPath);
-  repackAsarReplaceEntry(paths.asarPath, 'dist/preload.js', Buffer.from(built.text, 'utf8'), tmpPath);
+  repackAsarReplaceEntries(paths.asarPath, replacements, tmpPath);
 
-  const check = verifyPatchedAsar(tmpPath);
+  const check = verifyPatchedAsar(tmpPath, { allowedLoopbackUrls: allowed, dataDir });
   if (!check.ok) {
     safeUnlink(tmpPath);
     throw new Error(`Repacked ASAR verification failed: ${check.error}`);
@@ -756,7 +1048,7 @@ export function patchAsarFile(paths = resolveAntigravityPaths(), { stageOnly = f
   const res = atomicReplaceBinary(tmpPath, paths.asarPath);
   if (res.ok) {
     safeUnlink(paths.asarStagedPath);
-    const finalCheck = verifyPatchedAsar(paths.asarPath);
+    const finalCheck = verifyPatchedAsar(paths.asarPath, { allowedLoopbackUrls: allowed, dataDir });
     return { ok: finalCheck.ok, status: 'patched', changed: true, ...finalCheck };
   }
 
@@ -961,7 +1253,7 @@ export function patchLanguageServerFile(paths = resolveAntigravityPaths(), { sta
 
 // ----------------------------------------------------------- orchestration
 
-export function getPatchStatus({ dataDir = defaultDataDir(), installDir = null, force = false } = {}) {
+export function getPatchStatus({ dataDir = defaultDataDir(), installDir = null, force = false, allowedLoopbackUrls = null } = {}) {
   const paths = resolveAntigravityPaths(installDir);
   const installed = existsSync(paths.asarPath) && existsSync(paths.lsPath);
   if (!installed) {
@@ -1017,12 +1309,22 @@ export function getPatchStatus({ dataDir = defaultDataDir(), installDir = null, 
   const asarKey = `${Math.trunc(asarStat.mtimeMs)}:${asarStat.size}`;
   const lsKey = `${Math.trunc(lsStat.mtimeMs)}:${lsStat.size}`;
   const fingerprint = `${version}|${asarKey}|${lsKey}`;
+  const chained = Array.isArray(allowedLoopbackUrls) ? null : detectChainedLocalProxy({ dataDir });
+  const allowed = resolveAllowedLoopbackUrls({ allowedLoopbackUrls, dataDir });
+  const allowedKey = allowed.map(normalizeLoopbackUrl).filter(Boolean).sort().join(',');
 
   let asarPatched = false;
   let asarError = null;
+  let asarFatalError = null;
   const apState = loadAutopatchState(dataDir);
-  if (!force && apState.asarScanCache?.key === asarKey) {
+  if (
+    !force
+    && apState.asarScanCache?.key === asarKey
+    && apState.asarScanCache?.cacheVer === 3
+    && apState.asarScanCache?.allowedKey === allowedKey
+  ) {
     asarPatched = Boolean(apState.asarScanCache.patched);
+    asarError = apState.asarScanCache.asarError ?? null;
   } else {
     let fd = null;
     try {
@@ -1032,17 +1334,31 @@ export function getPatchStatus({ dataDir = defaultDataDir(), installDir = null, 
       if (entry) {
         const b = Buffer.alloc(entry.size);
         readSync(fd, b, 0, entry.size, meta.dataBase + Number(entry.offset));
-        asarPatched = isPreloadPatched(b.toString('utf8'));
+        const preloadOk = isPreloadPatched(b.toString('utf8'));
+        let lsDefaultsOk = true;
+        const lsDefEntry = getAsarEntry(meta.header, 'dist/lsDefaults.js');
+        if (lsDefEntry && lsDefEntry.offset !== undefined && !lsDefEntry.unpacked) {
+          const lb = Buffer.alloc(lsDefEntry.size);
+          readSync(fd, lb, 0, lsDefEntry.size, meta.dataBase + Number(lsDefEntry.offset));
+          const lsDefCheck = inspectLsDefaults(lb.toString('utf8'), { allowedLoopbackUrls: allowed });
+          if (lsDefCheck.hijacked) {
+            lsDefaultsOk = false;
+            asarError = `dist/lsDefaults.js endpoints hijacked to ${lsDefCheck.endpoints.join(', ')}`;
+          }
+        }
+        asarPatched = Boolean(preloadOk && lsDefaultsOk);
       } else {
-        asarError = 'dist/preload.js not found in app.asar';
+        asarFatalError = 'dist/preload.js not found in app.asar';
+        asarError = asarFatalError;
       }
     } catch (e) {
-      asarError = e?.message || String(e);
+      asarFatalError = e?.message || String(e);
+      asarError = asarFatalError;
     } finally {
       if (fd !== null) closeSync(fd);
     }
-    if (asarError === null) {
-      apState.asarScanCache = { key: asarKey, patched: asarPatched };
+    if (asarFatalError === null) {
+      apState.asarScanCache = { key: asarKey, cacheVer: 3, allowedKey, patched: asarPatched, asarError };
     }
   }
 
@@ -1071,9 +1387,11 @@ export function getPatchStatus({ dataDir = defaultDataDir(), installDir = null, 
     saveAutopatchState(dataDir, apState);
   } catch { /* best effort */ }
 
-  const scanError = asarError || lsError || null;
+  const scanError = asarFatalError || lsError || null;
   const staged = existsSync(paths.asarStagedPath) || existsSync(paths.lsStagedPath);
   const needsRepatch = scanError ? false : (!asarPatched || !lsPatched);
+  const hasAsarBackup = Boolean(findOriginalBackup(paths.asarPath, version));
+  const hasLsBackup = Boolean(findOriginalBackup(paths.lsPath, version));
 
   return {
     ok: !scanError,
@@ -1089,8 +1407,11 @@ export function getPatchStatus({ dataDir = defaultDataDir(), installDir = null, 
     lsPatched,
     lsPendingHits,
     lsError,
+    hasAsarBackup,
+    hasLsBackup,
     needsRepatch,
     staged,
+    chainedProxyUrl: chained?.url || (allowed[0] ?? null),
     error: scanError,
     lastAppliedAt: apState.lastAppliedAt ?? null,
     lastAppliedVersion: apState.lastAppliedVersion ?? null,
@@ -1105,6 +1426,7 @@ export function applyAllPatches({
   installDir = null,
   stageOnly = false,
   ensureUpdate = true,
+  allowedLoopbackUrls = null,
   log = null,
 } = {}) {
   const paths = resolveAntigravityPaths(installDir);
@@ -1127,7 +1449,7 @@ export function applyAllPatches({
   let lsRes;
   let errMsg = null;
   try {
-    asarRes = patchAsarFile(paths, { stageOnly, version });
+    asarRes = patchAsarFile(paths, { stageOnly, version, allowedLoopbackUrls, dataDir });
     log?.(`app.asar -> ${asarRes.status}`);
     lsRes = patchLanguageServerFile(paths, { stageOnly, version });
     log?.(`language_server -> ${lsRes.status}`);
@@ -1148,7 +1470,7 @@ export function applyAllPatches({
     };
   }
 
-  const st = getPatchStatus({ dataDir, installDir: paths.installDir, force: true });
+  const st = getPatchStatus({ dataDir, installDir: paths.installDir, force: true, allowedLoopbackUrls });
   const locked = Boolean(asarRes?.locked || lsRes?.locked);
   const apState = loadAutopatchState(dataDir);
   apState.lastError = null;
@@ -1178,5 +1500,152 @@ export function applyAllPatches({
     asar: asarRes,
     ls: lsRes,
     patchStatus: st,
+  };
+}
+
+function sha256FileHex(filePath) {
+  const hash = createHash('sha256');
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(LS_SCAN_CHUNK);
+    let pos = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, pos);
+      if (n <= 0) break;
+      hash.update(buf.subarray(0, n));
+      pos += n;
+    }
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function findOriginalBackup(targetPath, version = null) {
+  const verTag = version ? String(version).replace(/[^a-zA-Z0-9._-]/g, '_') : '';
+  if (verTag && verTag !== 'unknown') {
+    const exact = `${targetPath}.bak-v${verTag}`;
+    if (existsSync(exact)) return exact;
+  }
+  const dir = dirname(targetPath);
+  const prefix = `${basename(targetPath)}.bak-`;
+  if (!existsSync(dir)) return null;
+  try {
+    const candidates = readdirSync(dir)
+      .filter((name) => name.startsWith(prefix) && !name.includes('.tmp.') && !name.endsWith('.staged-patch'))
+      .map((name) => {
+        const full = join(dir, name);
+        try {
+          const st = statSync(full);
+          return st.isFile() && st.size > 0 ? { full, mtimeMs: st.mtimeMs } : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return candidates[0]?.full ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function restoreSingleFromBackup(targetPath, backupPath, label, log = null) {
+  if (!backupPath || !existsSync(backupPath)) {
+    return { ok: false, status: 'backup_missing', error: `${label} backup not found` };
+  }
+  try {
+    const curStat = existsSync(targetPath) ? statSync(targetPath) : null;
+    const bakStat = statSync(backupPath);
+    if (curStat && curStat.size === bakStat.size && sha256FileHex(targetPath) === sha256FileHex(backupPath)) {
+      log?.(`${label} already matches official backup`);
+      return { ok: true, status: 'already_official', changed: false, backupUsed: backupPath };
+    }
+  } catch { /* fall through to restore */ }
+
+  const tmp = `${targetPath}.restore.tmp.${process.pid}`;
+  safeUnlink(tmp);
+  copyFileSync(backupPath, tmp);
+  const rep = atomicReplaceBinary(tmp, targetPath);
+  if (!rep.ok) {
+    safeUnlink(tmp);
+    return {
+      ok: false,
+      locked: Boolean(rep.locked),
+      status: rep.locked ? 'locked' : 'error',
+      error: rep.error || `failed to replace ${label}`,
+      backupUsed: backupPath,
+    };
+  }
+  log?.(`${label} restored from ${backupPath}`);
+  return { ok: true, status: 'restored', changed: true, backupUsed: backupPath };
+}
+
+export function restoreOfficialBinaries({
+  dataDir = defaultDataDir(),
+  installDir = null,
+  log = null,
+} = {}) {
+  const paths = resolveAntigravityPaths(installDir);
+  if (!existsSync(paths.asarPath) || !existsSync(paths.lsPath)) {
+    return {
+      ok: false,
+      installed: false,
+      error: `Antigravity binaries not found under ${paths.installDir}`,
+    };
+  }
+
+  safeUnlink(paths.asarStagedPath);
+  safeUnlink(paths.lsStagedPath);
+
+  const version = readInstalledVersion(paths);
+  const updateRes = ensureAutoUpdateEnabled(paths);
+
+  const asarBak = findOriginalBackup(paths.asarPath, version);
+  let asarRes;
+  if (asarBak) {
+    asarRes = restoreSingleFromBackup(paths.asarPath, asarBak, 'app.asar', log);
+  } else {
+    const preStatus = getPatchStatus({ dataDir, installDir: paths.installDir, force: true });
+    asarRes = !preStatus.asarPatched
+      ? { ok: true, status: 'already_official', changed: false, backupUsed: null }
+      : { ok: false, status: 'backup_missing', error: 'app.asar backup not found' };
+  }
+
+  const lsBak = findOriginalBackup(paths.lsPath, version);
+  let lsRes;
+  if (lsBak) {
+    lsRes = restoreSingleFromBackup(paths.lsPath, lsBak, 'language_server', log);
+  } else {
+    const lsScan = scanLanguageServer(paths.lsPath);
+    lsRes = lsScan.hits.length > 0
+      ? { ok: true, status: 'already_official', changed: false, backupUsed: null }
+      : { ok: false, status: 'backup_missing', error: 'language_server backup not found' };
+  }
+
+  const apState = loadAutopatchState(dataDir);
+  delete apState.asarScanCache;
+  delete apState.lsScanCache;
+  delete apState.lastAttemptFingerprint;
+  saveAutopatchState(dataDir, apState);
+
+  const st = getPatchStatus({ dataDir, installDir: paths.installDir, force: true });
+  const locked = Boolean(asarRes.locked || lsRes.locked);
+  const ok = Boolean(!locked && asarRes.ok && lsRes.ok && !st.asarPatched && !st.lsPatched);
+
+  return {
+    ok,
+    installed: true,
+    locked,
+    version,
+    update: updateRes,
+    asar: asarRes,
+    ls: lsRes,
+    patchStatus: st,
+    error: ok
+      ? null
+      : (locked
+        ? 'Antigravity is running and holds file locks. Close Antigravity and re-run with --restore.'
+        : (asarRes.error || lsRes.error || 'restore failed')),
   };
 }

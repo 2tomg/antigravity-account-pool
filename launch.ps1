@@ -1,10 +1,8 @@
-# Launch Antigravity with the account-pool relay enabled.
+# Launch Antigravity with the hot-switch relay (:18090) and local network proxy (:24088 -> Mihomo).
 #
-# Sets CLOUD_CODE_URL before starting Antigravity. The Electron shell inherits
-# the environment and passes it to language_server.exe, which then routes every
-# v1internal:* call through the local relay instead of straight to Google. That
-# is what makes account switching hot: the relay swaps the Authorization header,
-# so Antigravity never restarts and the running conversation never breaks.
+# Promotes any pending/staged local patches while Antigravity is closed,
+# starts the relay daemon / network proxy if needed, and passes CLOUD_CODE_URL
+# plus standard HTTP_PROXY / HTTPS_PROXY / --proxy-server flags.
 #
 # This file is ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less
 # scripts using the ANSI codepage.
@@ -13,6 +11,8 @@ param(
     [int]$RelayPort = 18090,
     [switch]$NoRelay,
     [switch]$Restart,
+    [switch]$RestoreOfficial,
+    [switch]$SkipAutoPatch,
     [string]$ExePath = ""
 )
 
@@ -63,7 +63,17 @@ if ($running.Count -gt 0) {
         foreach ($p in $left) { try { Stop-Process -Id $p.Id -Force } catch { } }
         Start-Sleep -Seconds 2
     }
+    foreach ($ls in @(Get-Process language_server -ErrorAction SilentlyContinue)) {
+        try { Stop-Process -Id $ls.Id -Force } catch { }
+    }
     Write-Step "closed"
+} else {
+    $leftLs = @(Get-Process language_server -ErrorAction SilentlyContinue)
+    if ($leftLs.Count -gt 0) {
+        Write-Step "closing $($leftLs.Count) lingering language_server process(es)"
+        foreach ($ls in $leftLs) { try { Stop-Process -Id $ls.Id -Force } catch { } }
+        Start-Sleep -Seconds 1
+    }
 }
 
 # ---------------------------------------------------------------- relay config
@@ -79,12 +89,19 @@ if (-not (Test-Path $NodeExe)) {
 }
 
 $AutoPatchJs = Join-Path $PluginDir 'scripts\auto-patch.mjs'
-if ((Test-Path $AutoPatchJs) -and $NodeExe -and (Test-Path $NodeExe)) {
+if ($RestoreOfficial -and (Test-Path $AutoPatchJs) -and $NodeExe -and (Test-Path $NodeExe)) {
+    Write-Head "Restoring official Antigravity binaries"
+    & $NodeExe $AutoPatchJs --restore
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to restore official Antigravity binaries (exit $LASTEXITCODE)."
+    }
+    Write-Step "official binaries restored"
+} elseif (-not $RestoreOfficial -and -not $SkipAutoPatch -and (Test-Path $AutoPatchJs) -and $NodeExe -and (Test-Path $NodeExe)) {
     try {
-        & $NodeExe $AutoPatchJs --apply | Out-Null
-        Write-Step "autopatch check OK"
+        Write-Step "checking pending local patches..."
+        & $NodeExe $AutoPatchJs --apply-on-launch | Out-Null
     } catch {
-        Write-Step "autopatch check skipped: $($_.Exception.Message)"
+        Write-Step "pending patch check warning: $($_.Exception.Message)"
     }
 }
 
@@ -124,7 +141,7 @@ if (-not $NoRelay) {
 
     if (-not $ok -and (Test-Path $RelayJs) -and $NodeExe -and (Test-Path $NodeExe)) {
         Write-Step "starting standalone relay daemon..."
-        foreach ($v in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')) {
+        foreach ($v in @('CLOUD_CODE_URL', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')) {
             Remove-Item "Env:$v" -ErrorAction SilentlyContinue
         }
         Start-Process -FilePath $NodeExe -ArgumentList @($RelayJs, '--port', "$RelayPort") -WindowStyle Hidden | Out-Null
@@ -174,29 +191,40 @@ if (-not $NoRelay) {
 
 Write-Head "Launching"
 
-$launchArgs = @()
-if ($relayUrl) {
+Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+if (-not $NoRelay -and $relayUrl) {
     $env:CLOUD_CODE_URL = $relayUrl
-    Write-Step "CLOUD_CODE_URL=$relayUrl"
-    if ($appProxyUrl) {
-        $env:HTTP_PROXY = $appProxyUrl
-        $env:HTTPS_PROXY = $appProxyUrl
-        $env:ALL_PROXY = $appProxyUrl
-        $env:http_proxy = $appProxyUrl
-        $env:https_proxy = $appProxyUrl
-        $env:all_proxy = $appProxyUrl
-        $env:NO_PROXY = "127.0.0.1,localhost,::1"
-        $env:no_proxy = "127.0.0.1,localhost,::1"
-        $launchArgs = @("--proxy-server=$appProxyUrl", "--proxy-bypass-list=localhost;127.0.0.1;[::1]")
-        Write-Step "App Proxy=$appProxyUrl"
+    $chainNote = ""
+    if ((Test-Path $AutoPatchJs) -and $NodeExe -and (Test-Path $NodeExe)) {
+        try {
+            $resolvedUrl = (& $NodeExe $AutoPatchJs --resolve-cloud-code-url --relay-port "$RelayPort" 2>$null | Select-Object -First 1)
+            if ($resolvedUrl) { $resolvedUrl = $resolvedUrl.Trim() }
+            if ($resolvedUrl -match '^http://127\.0\.0\.1:\d+$' -and $resolvedUrl -ne $relayUrl) {
+                $env:CLOUD_CODE_URL = $resolvedUrl
+                $chainNote = " (via $resolvedUrl)"
+            }
+        } catch { }
     }
+    Write-Step "Hot-switch relay CLOUD_CODE_URL=$($env:CLOUD_CODE_URL)$chainNote"
 } else {
     Remove-Item Env:\CLOUD_CODE_URL -ErrorAction SilentlyContinue
 }
+$launchArgs = @()
+if ($appProxyUrl) {
+    $env:HTTP_PROXY = $appProxyUrl
+    $env:HTTPS_PROXY = $appProxyUrl
+    $env:ALL_PROXY = $appProxyUrl
+    $env:http_proxy = $appProxyUrl
+    $env:https_proxy = $appProxyUrl
+    $env:all_proxy = $appProxyUrl
+    $env:NO_PROXY = "127.0.0.1,localhost,::1"
+    $env:no_proxy = "127.0.0.1,localhost,::1"
+    $launchArgs = @("--proxy-server=$appProxyUrl", "--proxy-bypass-list=localhost;127.0.0.1;[::1]")
+    Write-Step "Network Proxy=$appProxyUrl"
+} else {
+    Write-Step "Launching directly without local proxy override"
+}
 
-# Start-Process inherits this process's environment, which is where the
-# CLOUD_CODE_URL and proxy values have to be for the language server to pick up.
-Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 if ($launchArgs.Count -gt 0) {
     $proc = Start-Process -FilePath $ExePath -ArgumentList $launchArgs -PassThru
 } else {
@@ -205,11 +233,15 @@ if ($launchArgs.Count -gt 0) {
 Write-Step "started pid $($proc.Id)"
 
 Write-Host ""
-Write-Host "Hot switching is active." -ForegroundColor Green
-Write-Host "Switching accounts in the panel now only changes relay routing;"
-Write-Host "Antigravity and the current conversation keep running."
-Write-Host ""
-Write-Host "Verify the relay is in use:"
-Write-Host "  Select-String -Path `"$env:APPDATA\Antigravity\logs\language_server.log`" -Pattern 'Overriding CloudCodeServerURL' | Select-Object -Last 1"
+Write-Host "Launch complete." -ForegroundColor Green
+if (-not $NoRelay -and $relayUrl) {
+    if ($appProxyUrl) {
+        Write-Host "Antigravity launched with hot-switch relay ($relayUrl) and proxy ($appProxyUrl)."
+    } else {
+        Write-Host "Antigravity launched with hot-switch relay ($relayUrl)."
+    }
+} else {
+    Write-Host "Antigravity runs without hot-switch relay (-NoRelay)."
+}
 Write-Host ""
 Write-Host "Panel: sidecar://antigravity-account-pool/pool/"

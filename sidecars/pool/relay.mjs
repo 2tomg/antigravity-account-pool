@@ -9,16 +9,24 @@
 
 import { createServer } from 'node:http';
 import net from 'node:net';
-import { appendFileSync, mkdirSync, statSync, readFileSync, renameSync, truncateSync } from 'node:fs';
+import { existsSync, appendFileSync, mkdirSync, statSync, readFileSync, renameSync, truncateSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, inflateSync, brotliDecompressSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 
 import {
-  loadPool, decodeTokenAsync, warmTokenCache, refreshAccessToken,
+  loadPool, decodeTokenAsync, warmTokenCache, refreshAccessToken, fetchProjectId,
   LOG_DIR, POOL_FILE, DATA_DIR, accountSupportsModel, pruneConversationBindings,
+  OFFICIAL_TERMS_URL, OFFICIAL_APPEAL_URL, isValidGeminiApiKey,
 } from './lib/pool.mjs';
+import {
+  ThoughtSignatureCache, buildAnthropicModelList, resolvePoolModelId,
+  buildPublicGeminiModelList, resolvePublicGeminiModelId, translateAnthropicToGeminiPublic,
+  translateAnthropicToV1Internal, createV1InternalToAnthropicStream,
+  buildAnthropicNonStreamingResponse, estimateAnthropicInputTokens,
+  formatAnthropicError,
+} from './lib/anthropic-bridge.mjs';
 import { requestViaProxy, openProxySocket } from './lib/proxy-http.mjs';
 import {
   loadProxyStore, readProxyRuntime, resolveAccountProxyUrl,
@@ -28,6 +36,7 @@ import {
 import {
   loadTokenUsage, saveTokenUsage, recordTokenUsage, resetTokenUsage,
   summarizePoolTokenUsage, summarizePoolTokenUsageByRange, attachUsageTap,
+  createTokenSpeedTracker, tokenUsageFileFor,
 } from './lib/token-usage.mjs';
 
 // ------------------------------------------------------------------ config
@@ -41,6 +50,7 @@ function arg(name, fallback) {
 const PORT = Number(arg('port', '18090'));
 const APP_PROXY_PORT = Number(arg('app-proxy-port', '24088'));
 const UPSTREAM = arg('upstream', 'https://daily-cloudcode-pa.googleapis.com');
+const GEMINI_PUBLIC_BASE_DEFAULT = arg('gemini-api-base', 'https://generativelanguage.googleapis.com');
 const HOST = arg('host', '127.0.0.1');
 const QUIET = args.includes('--quiet');
 
@@ -48,9 +58,11 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const RELAY_BUILD_ID = (() => {
   try {
     const h = createHash('sha256');
-    for (const rel of ['relay.mjs', 'relay-daemon.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-parser.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs', 'lib/token-usage.mjs', 'lib/autopatch.mjs']) {
+    for (const rel of ['relay.mjs', 'relay-daemon.mjs', 'lib/anthropic-bridge.mjs', 'lib/proxy-manager.mjs', 'lib/proxy-parser.mjs', 'lib/proxy-http.mjs', 'lib/pool.mjs', 'lib/token-usage.mjs', 'lib/autopatch.mjs', 'lib/agy-cli.mjs']) {
+      const p = join(__dirname, rel);
+      if (!existsSync(p)) continue;
       h.update(rel);
-      h.update(readFileSync(join(__dirname, rel)));
+      h.update(readFileSync(p));
     }
     return h.digest('hex').slice(0, 16);
   } catch {
@@ -59,8 +71,11 @@ export const RELAY_BUILD_ID = (() => {
 })();
 
 let upstreamBase = UPSTREAM;
+let geminiApiBase = GEMINI_PUBLIC_BASE_DEFAULT;
 let logSink = null;
 let pruneTimer = null;
+let shuttingDown = false;
+let loggedLegacyCloudCodeWarning = false;
 
 mkdirSync(LOG_DIR, { recursive: true });
 const LOG_FILE = join(LOG_DIR, 'relay.log');
@@ -107,6 +122,7 @@ function log(msg) {
 
 const state = {
   pool: null,
+  poolInjected: false,
   dataDir: DATA_DIR,
   proxyStore: null,
   proxyRuntime: null,
@@ -115,7 +131,7 @@ const state = {
   cooldownMs: 15000,
   consecutive429: 0,
   startedAt: new Date().toISOString(),
-  sidecarControl: null,
+  sidecarControls: new Map(), // port -> { port, token, lastSeen }
   bindings: new Map(), // explicit conversationId -> accountId
   inFlightByAccount: new Map(), // accountId -> active request count
   appProxy: {
@@ -133,31 +149,82 @@ const state = {
   },
 };
 
+const speedTracker = createTokenSpeedTracker();
+const externalStreams = new Map(); // streamKey -> { id, model, startedAt }
+const EXTERNAL_STREAM_TTL_MS = 10 * 60 * 1000;
 let tokenUsageDirty = false;
-let tokenUsageFlushTimer = null;
+let tokenUsageSig = null;
+
+function pruneExternalStreams(now = Date.now()) {
+  for (const [k, entry] of externalStreams.entries()) {
+    if (now - (entry.updatedAt || entry.startedAt) > EXTERNAL_STREAM_TTL_MS) {
+      externalStreams.delete(k);
+    }
+  }
+}
+
+function normalizeTelemetryUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const toInt = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const inputTokens = toInt(raw.inputTokens ?? raw.input_tokens);
+  const rawOut = toInt(raw.outputTokens ?? raw.output_tokens);
+  const thoughtTokens = toInt(raw.thoughtTokens ?? raw.thought_tokens);
+  const cachedTokens = toInt(raw.cachedTokens ?? raw.cachedReadTokens ?? raw.cached_read_tokens);
+  const rawTotal = toInt(raw.totalTokens ?? raw.total_tokens);
+  // ACP `usage.outputTokens` can include `thoughtTokens` (`totalTokens === input + output`).
+  // Split out thoughtTokens when rawTotal matches input + output so token-usage won't double-count.
+  const outputTokens = (thoughtTokens > 0 && rawOut >= thoughtTokens && rawTotal > 0 && rawTotal <= inputTokens + rawOut)
+    ? (rawOut - thoughtTokens)
+    : rawOut;
+  const totalTokens = Math.max(rawTotal, inputTokens + outputTokens + thoughtTokens);
+  if (inputTokens <= 0 && outputTokens <= 0 && thoughtTokens <= 0 && cachedTokens <= 0 && totalTokens <= 0) {
+    return null;
+  }
+  return { inputTokens, outputTokens, thoughtTokens, cachedTokens, totalTokens };
+}
+
+function fileSig(filePath) {
+  try {
+    const st = statSync(filePath, { throwIfNoEntry: false });
+    return st ? `${st.mtimeMs}:${st.size}` : '0:0';
+  } catch {
+    return '0:0';
+  }
+}
+
+function reloadTokenUsageIfChanged() {
+  const file = tokenUsageFileFor(state.dataDir);
+  const sig = fileSig(file);
+  if (!state.tokenUsage || sig !== tokenUsageSig) {
+    state.tokenUsage = loadTokenUsage(state.dataDir);
+    tokenUsageSig = fileSig(file);
+    return true;
+  }
+  return false;
+}
 
 function flushTokenUsageNow() {
-  if (tokenUsageFlushTimer) {
-    clearTimeout(tokenUsageFlushTimer);
-    tokenUsageFlushTimer = null;
-  }
   if (!tokenUsageDirty || !state.tokenUsage) return;
   try {
     saveTokenUsage(state.tokenUsage, state.dataDir);
+    tokenUsageSig = fileSig(tokenUsageFileFor(state.dataDir));
     tokenUsageDirty = false;
   } catch (e) {
     log(`failed to save token-usage.json: ${e?.message || e}`);
   }
 }
 
-function scheduleTokenUsageFlush() {
-  tokenUsageDirty = true;
-  if (tokenUsageFlushTimer) return;
-  tokenUsageFlushTimer = setTimeout(() => {
-    tokenUsageFlushTimer = null;
-    flushTokenUsageNow();
-  }, 800);
-  tokenUsageFlushTimer.unref?.();
+function isAllNetworkFailures(tried, triedReasons) {
+  if (!tried || tried.size === 0) return false;
+  return [...tried].every((id) => {
+    const rr = triedReasons.get(id);
+    if (rr === 'transport' || rr === 'token-network') return true;
+    const acct = state.pool?.accounts?.find((x) => x.id === id);
+    return Boolean(acct?.quota?.network);
+  });
 }
 
 /** Access token cache: accountId -> { token, expiresAt } */
@@ -166,6 +233,32 @@ const tokenCache = new Map();
 /** Per-conversation account affinity */
 const affinity = new Map(); // conversationKey -> { accountId, lastSeen }
 const AFFINITY_TTL_MS = 30 * 60 * 1000;
+
+function isCompliantMode() {
+  return state.pool?.settings?.complianceMode === 'compliant';
+}
+
+function resolveOfficialGeminiApiKey(req = null) {
+  const candidates = [];
+  if (req?.headers) {
+    const xApiKey = req.headers['x-api-key'];
+    if (typeof xApiKey === 'string') candidates.push(xApiKey);
+    const authHdr = String(req.headers.authorization || '');
+    const m = authHdr.match(/^Bearer\s+(.+)$/i);
+    if (m?.[1]) candidates.push(m[1]);
+  }
+  if (typeof state.pool?.settings?.geminiApiKey === 'string') {
+    candidates.push(state.pool.settings.geminiApiKey);
+  }
+  if (typeof process.env.GEMINI_API_KEY === 'string') {
+    candidates.push(process.env.GEMINI_API_KEY);
+  }
+  for (const cand of candidates) {
+    const trimmed = String(cand || '').trim();
+    if (isValidGeminiApiKey(trimmed)) return trimmed;
+  }
+  return null;
+}
 
 function multiConvMode() {
   return state.pool?.settings?.multiConversationMode === 'shared' ? 'shared' : 'isolate';
@@ -193,17 +286,105 @@ function incInFlight(accountId) {
   };
 }
 
-/** Safely parse inbound JSON body, handling gzip-compressed payloads. */
+const PROJECT_ID_TTL_MS = 6 * 3600 * 1000;
+const projectIdCache = new Map(); // accountId -> { projectId, at }
+const signatureCache = new ThoughtSignatureCache();
+
+async function resolveAccountProjectId(account, accessToken, proxyUrl = null) {
+  if (!account) return 'aicode-consumers';
+  const cached = projectIdCache.get(account.id);
+  if (cached && (Date.now() - cached.at < PROJECT_ID_TTL_MS)) {
+    return cached.projectId;
+  }
+  const rawMetaPid = account.tokenMeta?.projectId || account.tokenMeta?.project_id || null;
+  const metaPid = account.projectId
+    || (rawMetaPid && rawMetaPid !== 'aicode-consumers' ? rawMetaPid : null);
+  if (metaPid) {
+    projectIdCache.set(account.id, { projectId: metaPid, at: Date.now() });
+    return metaPid;
+  }
+  try {
+    const res = await fetchProjectId(accessToken, { proxyUrl });
+    const pid = res?.ok && res.projectId ? String(res.projectId) : 'aicode-consumers';
+    projectIdCache.set(account.id, { projectId: pid, at: Date.now() });
+    return pid;
+  } catch {
+    return 'aicode-consumers';
+  }
+}
+
 function parseJsonBody(req, bodyBuf) {
   if (!bodyBuf?.length) return null;
   try {
     const enc = String(req.headers['content-encoding'] || '').toLowerCase();
     const isGzip = enc.includes('gzip') || (bodyBuf.length >= 2 && bodyBuf[0] === 0x1f && bodyBuf[1] === 0x8b);
-    const rawBuf = isGzip ? gunzipSync(bodyBuf, { maxOutputLength: 4 * 1024 * 1024 }) : bodyBuf;
+    const rawBuf = isGzip ? gunzipSync(bodyBuf, { maxOutputLength: 16 * 1024 * 1024 }) : bodyBuf;
     return JSON.parse(rawBuf.toString('utf8'));
   } catch {
     return null;
   }
+}
+
+async function readStreamBuffer(stream, maxBytes = 16 * 1024 * 1024) {
+  if (!stream) return Buffer.alloc(0);
+  const chunks = [];
+  let total = 0;
+  for await (const c of stream) {
+    total += c.length;
+    if (total > maxBytes) {
+      stream.destroy?.();
+      throw new Error('upstream response too large');
+    }
+    chunks.push(c);
+  }
+  return Buffer.concat(chunks);
+}
+
+function decompressResponseBuffer(buf, encodingHeader) {
+  if (!buf?.length) return Buffer.alloc(0);
+  const enc = String(encodingHeader || '').toLowerCase();
+  if (enc.includes('gzip') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
+    return gunzipSync(buf);
+  }
+  if (enc.includes('br')) return brotliDecompressSync(buf);
+  if (enc.includes('deflate')) return inflateSync(buf);
+  return buf;
+}
+
+function extractAnthropicConvKey(req, parsedBody) {
+  const fromHeaders = extractConversationKey(req, null);
+  if (fromHeaders) return fromHeaders;
+  const userId = parsedBody?.metadata?.user_id;
+  if (typeof userId === 'string' && userId.trim()) {
+    const trimmed = userId.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj?.session_id) return `mm:${String(obj.session_id).toLowerCase()}`;
+        if (obj?.sessionId) return `mm:${String(obj.sessionId).toLowerCase()}`;
+      } catch { /* fall through */ }
+    }
+    const m = trimmed.match(/session[_:]([0-9a-f-]+)/i);
+    if (m) return `mm:${m[1].toLowerCase()}`;
+    return `mm:${createHash('sha1').update(trimmed).digest('hex').slice(0, 16)}`;
+  }
+  const msgs = parsedBody?.messages;
+  if (Array.isArray(msgs) && msgs.length > 0) {
+    try {
+      const digest = createHash('sha1').update(JSON.stringify(msgs[0])).digest('hex').slice(0, 16);
+      return `fp:${digest}`;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+function sendAnthropicJson(res, status, payload) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+  });
+  res.end(JSON.stringify(payload));
 }
 
 export function extractConversationKey(req, parsedBody) {
@@ -293,12 +474,19 @@ function reloadPoolIfChanged() {
   } catch { /* ignore */ }
 
   try {
-    const st = statSync(POOL_FILE);
+    const targetPoolFile = state.dataDir === DATA_DIR
+      ? POOL_FILE
+      : join(state.dataDir, 'pool.json');
+    if (state.poolInjected && targetPoolFile === POOL_FILE) return;
+    const st = statSync(targetPoolFile, { throwIfNoEntry: false });
+    if (!st) return;
     if (st.mtimeMs === poolMtime) return;
     poolMtime = st.mtimeMs;
-    const fresh = loadPool();
+    const fresh = targetPoolFile === POOL_FILE
+      ? loadPool()
+      : JSON.parse(readFileSync(targetPoolFile, 'utf8'));
 
-    for (const acct of fresh.accounts) {
+    for (const acct of fresh.accounts || []) {
       if (bannedByRelay.has(acct.id)) {
         const bannedAt = bannedByRelay.get(acct.id);
         const recAt = acct.recoveredAt ? Date.parse(acct.recoveredAt) : 0;
@@ -315,12 +503,14 @@ function reloadPoolIfChanged() {
 
     state.pool = fresh;
     syncBindingsFromPool(fresh);
-    if (!state.activeId || !fresh.accounts.some((a) => a.id === state.activeId && !a.disabled)) {
-      const first = fresh.accounts.find((a) => !a.disabled);
+    if (!state.activeId || !(fresh.accounts || []).some((a) => a.id === state.activeId && !a.disabled)) {
+      const first = (fresh.accounts || []).find((a) => !a.disabled);
       state.activeId = first?.id ?? null;
     }
 
-    warmTokenCache(fresh.accounts).catch(() => {});
+    if (!isCompliantMode()) {
+      warmTokenCache(fresh.accounts).catch(() => {});
+    }
   } catch { /* file may be mid-write; next request retries */ }
 }
 
@@ -642,21 +832,25 @@ function peekStream(stream, maxBytes = 8192, timeoutMs = 4000) {
 }
 
 async function reportToSidecar(accountId, patch) {
-  const ctl = state.sidecarControl;
-  if (!ctl?.port) return false;
-  try {
-    const headers = { 'content-type': 'application/json' };
-    if (ctl.token) headers['x-sidecar-token'] = ctl.token;
-    const r = await fetch(`http://127.0.0.1:${ctl.port}/api/relay-report`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ accountId, patch }),
-      signal: AbortSignal.timeout(5000),
-    });
-    return r.ok;
-  } catch {
-    return false;
-  }
+  if (!state.sidecarControls || state.sidecarControls.size === 0) return false;
+  const entries = [...state.sidecarControls.entries()];
+  const settled = await Promise.all(entries.map(async ([port, ctl]) => {
+    try {
+      const headers = { 'content-type': 'application/json' };
+      if (ctl.token) headers['x-sidecar-token'] = ctl.token;
+      const r = await fetch(`http://127.0.0.1:${port}/api/relay-report`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ accountId, patch }),
+        signal: AbortSignal.timeout(5000),
+      });
+      return r.ok;
+    } catch {
+      state.sidecarControls.delete(port);
+      return false;
+    }
+  }));
+  return settled.some(Boolean);
 }
 
 function persistAccountPatch(accountId, patch) {
@@ -734,7 +928,7 @@ async function resolveAppProxy() {
   };
 }
 
-async function proxyPassthrough({ req, path, bodyBuf, res }) {
+async function proxyPassthrough({ req, path, bodyBuf, res, tapUsage = false, preserveUa = false }) {
   const headers = {};
   let clientUa = null;
   for (const [k, v] of Object.entries(req.headers)) {
@@ -744,10 +938,14 @@ async function proxyPassthrough({ req, path, bodyBuf, res }) {
     if (lk === 'user-agent') { clientUa = String(v); continue; }
     headers[k] = v;
   }
-  headers['user-agent'] = (clientUa && /antigravity/i.test(clientUa)) ? clientUa : DEFAULT_UA;
+  if (preserveUa) {
+    if (clientUa) headers['user-agent'] = clientUa;
+  } else {
+    headers['user-agent'] = (clientUa && /antigravity/i.test(clientUa)) ? clientUa : DEFAULT_UA;
+  }
 
   let px = await resolveAppProxy();
-  if (!px.proxyUrl) {
+  if (!px.proxyUrl && !preserveUa) {
     px = await resolveRelayProxy(accountById(state.activeId));
   }
   const r = await proxyOnce({ method: req.method, path, headers, bodyBuf, proxyUrl: px.proxyUrl });
@@ -758,6 +956,37 @@ async function proxyPassthrough({ req, path, bodyBuf, res }) {
     return { status: 502, proxyName: px.proxyName };
   }
 
+  const started = Date.now();
+  const parsedReq = tapUsage ? parseJsonBody(req, bodyBuf) : null;
+  const reqModel = parsedReq ? modelOf(parsedReq) : null;
+  if (tapUsage && r.status >= 200 && r.status < 300 && /generateContent|streamGenerateContent/i.test(path)) {
+    const streamId = speedTracker.startStream({ model: reqModel, startedAt: started });
+    attachUsageTap(r.stream, {
+      path,
+      headers: r.headers,
+      requestModel: reqModel,
+      onProgress: (prog) => speedTracker.recordProgress(streamId, prog),
+      onEnd: (fin) => speedTracker.endStream(streamId, fin),
+      onUsage: ({ model, usage }) => {
+        const activeAcct = accountById(state.activeId);
+        const accId = activeAcct?.id || 'antigravity-local';
+        const accEmail = activeAcct?.email || 'Antigravity';
+        reloadTokenUsageIfChanged();
+        recordTokenUsage(state.tokenUsage, {
+          accountId: accId,
+          email: accEmail,
+          model,
+          usage,
+        });
+        tokenUsageDirty = true;
+        flushTokenUsageNow();
+      },
+    });
+  }
+
+  res.once('close', () => {
+    if (!res.writableEnded) r.stream?.destroy();
+  });
   res.writeHead(r.status, filterResponseHeaders(r.headers ?? {}));
   r.stream.pipe(res);
   r.stream.on('error', () => res.end());
@@ -782,8 +1011,20 @@ const server = createServer(async (req, res) => {
   const path = req.url || '/';
 
   reloadPoolIfChanged();
+  const pathname = path.split('?')[0];
 
-  if (path === '/__pool/health') {
+  if (pathname === '/__pool/speed' && req.method === 'GET') {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+    });
+    res.end(JSON.stringify({ ok: true, ...speedTracker.getSnapshot() }));
+    return;
+  }
+
+  if (pathname === '/__pool/health') {
+    reloadTokenUsageIfChanged();
     const activeConvs = [];
     const seen = new Set();
     for (const [k, accId] of state.bindings) {
@@ -806,12 +1047,20 @@ const server = createServer(async (req, res) => {
         lastSeen: v.lastSeen,
       });
     }
-    res.writeHead(200, { 'content-type': 'application/json' });
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'access-control-allow-origin': '*',
+    });
     res.end(JSON.stringify({
       ok: true,
       pid: process.pid,
       buildId: RELAY_BUILD_ID,
       startedAt: state.startedAt,
+      complianceMode: isCompliantMode() ? 'compliant' : 'legacy',
+      rawOAuthProxyDisabled: isCompliantMode(),
+      geminiApiConfigured: Boolean(resolveOfficialGeminiApiKey(null)),
+      termsUrl: OFFICIAL_TERMS_URL,
+      appealUrl: OFFICIAL_APPEAL_URL,
       appProxyPort: state.appProxy.port,
       appProxyUrl: state.appProxy.url,
       appProxy: state.appProxy,
@@ -833,6 +1082,7 @@ const server = createServer(async (req, res) => {
       tokenUsageUpdatedAt: state.tokenUsage?.updatedAt ?? null,
       tokenUsageSummary: summarizePoolTokenUsage(state.tokenUsage),
       tokenUsageByRange: summarizePoolTokenUsageByRange(state.tokenUsage),
+      tokenSpeed: speedTracker.getSnapshot(),
       affinitySize: affinity.size,
     }));
     return;
@@ -861,6 +1111,102 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/__pool/telemetry' && req.method === 'POST') {
+    const ra = String(req.socket?.remoteAddress || '');
+    const isLocal = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
+    if (!isLocal) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'loopback only' }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let body = {};
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'invalid json' }));
+      return;
+    }
+
+    const now = Date.now();
+    pruneExternalStreams(now);
+    const streamKey = String(body.streamKey || '').trim() || `ext-${now}`;
+    const event = String(body.event || 'end').trim().toLowerCase();
+    const model = String(body.model || 'unknown').trim() || 'unknown';
+
+    if (event === 'start') {
+      const prev = externalStreams.get(streamKey);
+      if (prev) {
+        speedTracker.endStream(prev.id, { model: prev.model, usage: null, endedAt: now });
+        externalStreams.delete(streamKey);
+      }
+      const startedAt = Number.isFinite(Number(body.startedAt)) ? Number(body.startedAt) : now;
+      const id = speedTracker.startStream({ model, startedAt });
+      externalStreams.set(streamKey, { id, model, startedAt, updatedAt: now });
+    } else if (event === 'progress') {
+      let ext = externalStreams.get(streamKey);
+      if (!ext) {
+        const startedAt = Number.isFinite(Number(body.startedAt)) ? Number(body.startedAt) : now;
+        const id = speedTracker.startStream({ model, startedAt });
+        ext = { id, model, startedAt, updatedAt: now };
+        externalStreams.set(streamKey, ext);
+      }
+      ext.model = model !== 'unknown' ? model : ext.model;
+      ext.updatedAt = now;
+      speedTracker.recordProgress(ext.id, {
+        model: ext.model,
+        deltaTokens: Number(body.deltaTokens || 0),
+        deltaOutputTokens: Number(body.deltaOutputTokens || 0),
+        deltaThoughtTokens: Number(body.deltaThoughtTokens || 0),
+        totalGenTokens: Number(body.totalGenTokens || 0),
+        at: now,
+      });
+    } else if (event === 'end') {
+      const ext = externalStreams.get(streamKey);
+      externalStreams.delete(streamKey);
+      const usage = normalizeTelemetryUsage(body.usage);
+      const endedAt = Number.isFinite(Number(body.endedAt)) ? Number(body.endedAt) : now;
+      if (ext) {
+        speedTracker.endStream(ext.id, {
+          model: model !== 'unknown' ? model : ext.model,
+          usage,
+          estGenTokens: Number(body.estGenTokens || 0),
+          estOutTokens: Number(body.estOutTokens || 0),
+          estThoughtTokens: Number(body.estThoughtTokens || 0),
+          endedAt,
+        });
+      }
+      if (usage && usage.totalTokens > 0) {
+        const emailHint = typeof body.accountEmail === 'string' ? body.accountEmail.trim().toLowerCase() : '';
+        const acct = (emailHint && (state.pool?.accounts || []).find((a) => a.email?.toLowerCase() === emailHint))
+          || accountById(state.activeId)
+          || (state.pool?.accounts || []).find((a) => !a.disabled)
+          || null;
+        const accountId = acct?.id || 'agy-cli';
+        const email = acct?.email || (emailHint || 'antigravity-cli');
+        reloadTokenUsageIfChanged();
+        recordTokenUsage(state.tokenUsage, {
+          accountId,
+          email,
+          model,
+          usage,
+        });
+        tokenUsageDirty = true;
+        flushTokenUsageNow();
+      }
+      if (body.countRequest !== false) {
+        state.stats.requests++;
+      }
+    }
+
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+    });
+    res.end(JSON.stringify({ ok: true, tokenSpeed: speedTracker.getSnapshot() }));
+    return;
+  }
+
   if (path === '/__pool/shutdown' && req.method === 'POST') {
     const ra = String(req.socket?.remoteAddress || '');
     const isLocal = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
@@ -869,9 +1215,12 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, error: 'loopback only' }));
       return;
     }
+    shuttingDown = true;
     log(`shutdown requested via /__pool/shutdown (pid ${process.pid})`);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: true, pid: process.pid }));
+    const forceExit = setTimeout(() => process.exit(0), 2000);
+    forceExit.unref?.();
     setTimeout(() => {
       stopRelay().catch(() => {}).finally(() => process.exit(0));
     }, 30);
@@ -907,7 +1256,14 @@ const server = createServer(async (req, res) => {
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { /* ignore */ }
 
     if (body.sidecar?.port) {
-      state.sidecarControl = { port: Number(body.sidecar.port), token: body.sidecar.token || null };
+      const sp = Number(body.sidecar.port);
+      if (Number.isInteger(sp) && sp > 0 && sp <= 65535) {
+        state.sidecarControls.set(sp, {
+          port: sp,
+          token: body.sidecar.token || null,
+          lastSeen: Date.now(),
+        });
+      }
     }
 
     if (Array.isArray(body.unbanIds)) {
@@ -1004,9 +1360,19 @@ const server = createServer(async (req, res) => {
         }
       }
 
-      warmTokenCache(state.pool.accounts).catch(() => {});
+      if (!isCompliantMode()) {
+        warmTokenCache(state.pool.accounts).catch(() => {});
+      }
     }
 
+    if (body.complianceMode === 'compliant' || body.complianceMode === 'legacy') {
+      state.pool.settings = state.pool.settings || {};
+      state.pool.settings.complianceMode = body.complianceMode;
+    }
+    if (typeof body.geminiApiKey === 'string') {
+      state.pool.settings = state.pool.settings || {};
+      state.pool.settings.geminiApiKey = body.geminiApiKey.trim();
+    }
     if (body.multiConversationMode === 'shared' || body.multiConversationMode === 'isolate') {
       state.pool.settings = state.pool.settings || {};
       state.pool.settings.multiConversationMode = body.multiConversationMode;
@@ -1034,7 +1400,449 @@ const server = createServer(async (req, res) => {
     }
 
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, applied, count: state.pool.accounts.length, sidecarControl: Boolean(state.sidecarControl) }));
+    res.end(JSON.stringify({ ok: true, applied, count: state.pool.accounts.length, sidecarControl: state.sidecarControls.size > 0 }));
+    return;
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, POST, OPTIONS',
+      'access-control-allow-headers': 'content-type, authorization, x-api-key, anthropic-version, anthropic-beta, x-session-id, x-conversation-id, x-sidecar-token',
+      'access-control-max-age': '86400',
+    });
+    res.end();
+    return;
+  }
+
+  if ((pathname === '/v1/models' || pathname === '/models') && req.method === 'GET') {
+    const list = isCompliantMode()
+      ? buildPublicGeminiModelList()
+      : buildAnthropicModelList(state.pool);
+    sendAnthropicJson(res, 200, list);
+    return;
+  }
+
+  if ((pathname === '/v1/messages/count_tokens' || pathname === '/messages/count_tokens') && req.method === 'POST') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyBuf = chunks.length ? Buffer.concat(chunks) : null;
+    const parsed = parseJsonBody(req, bodyBuf);
+    if (!parsed) {
+      sendAnthropicJson(res, 400, formatAnthropicError(400, 'invalid JSON request body', 'invalid_request_error'));
+      return;
+    }
+    sendAnthropicJson(res, 200, { input_tokens: estimateAnthropicInputTokens(parsed) });
+    return;
+  }
+
+  if ((pathname === '/v1/messages' || pathname === '/messages') && req.method === 'POST') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyBuf = chunks.length ? Buffer.concat(chunks) : null;
+    const parsedBody = parseJsonBody(req, bodyBuf);
+    if (!parsedBody || !Array.isArray(parsedBody.messages)) {
+      sendAnthropicJson(res, 400, formatAnthropicError(400, 'invalid Anthropic Messages request body', 'invalid_request_error'));
+      return;
+    }
+
+    state.stats.requests++;
+    const requestedModel = modelOf(parsedBody) || 'gemini-2.5-flash';
+    const wantsStream = Boolean(parsedBody.stream);
+    const convKey = extractAnthropicConvKey(req, parsedBody);
+
+    if (isCompliantMode()) {
+      const apiKey = resolveOfficialGeminiApiKey(req);
+      if (!apiKey) {
+        sendAnthropicJson(
+          res,
+          403,
+          formatAnthropicError(
+            403,
+            `合规模式已停用 Antigravity OAuth 原始模型代理（依据 ${OFFICIAL_TERMS_URL}）。请在插件「策略与参数」填入 Google AI Studio 官方 GEMINI_API_KEY（https://aistudio.google.com/apikey），或在 MathModel 中使用已注册的 antigravity-cli MCP 子代理（agy -p）。`,
+            'permission_error'
+          )
+        );
+        return;
+      }
+
+      const targetModel = resolvePublicGeminiModelId(requestedModel);
+      const publicPayload = translateAnthropicToGeminiPublic(
+        { ...parsedBody, model: targetModel },
+        { sessionId: convKey, signatureCache }
+      );
+      const publicBuf = Buffer.from(JSON.stringify(publicPayload), 'utf8');
+      const apiPath = `/v1beta/models/${encodeURIComponent(targetModel)}:${wantsStream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
+      const apiUrl = new URL(apiPath, geminiApiBase);
+      const px = await resolveAppProxy();
+
+      const r = await requestViaProxy({
+        url: apiUrl,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+          accept: wantsStream ? 'text/event-stream' : 'application/json',
+          'user-agent': 'antigravity-compliant-bridge/1.0',
+        },
+        body: publicBuf,
+        proxyUrl: px.proxyUrl,
+        timeoutMs: 180000,
+      });
+
+      if (r.status === 0 || !r.stream) {
+        if (px.proxyUrl) invalidateMihomoAliveCache(state.dataDir);
+        state.stats.failures++;
+        log(`official gemini transport error: ${r.error}`);
+        sendAnthropicJson(res, 502, formatAnthropicError(502, r.error || 'Gemini API unreachable', 'api_error'));
+        return;
+      }
+
+      if (r.status >= 400) {
+        let errText = '';
+        try {
+          const rawErrBuf = await readStreamBuffer(r.stream, 2 * 1024 * 1024);
+          errText = decompressResponseBuffer(rawErrBuf, r.headers?.['content-encoding']).toString('utf8');
+        } catch {
+          errText = `upstream HTTP ${r.status}`;
+        }
+        let msg = errText;
+        try {
+          const j = JSON.parse(errText);
+          msg = j?.error?.message || j?.message || errText;
+        } catch { /* plain text */ }
+        log(`official gemini ${r.status} (${targetModel}): ${String(msg).replace(/\s+/g, ' ').slice(0, 320)}`);
+        sendAnthropicJson(res, r.status, formatAnthropicError(r.status, msg));
+        return;
+      }
+
+      const recordOfficialUsage = ({ model, usage }) => {
+        reloadTokenUsageIfChanged();
+        recordTokenUsage(state.tokenUsage, {
+          accountId: 'gemini-api-key',
+          email: 'Gemini Official API',
+          model,
+          usage,
+        });
+        tokenUsageDirty = true;
+        flushTokenUsageNow();
+        log(`tokens official-api ${model}: in=${usage.inputTokens} out=${usage.outputTokens}${usage.thoughtTokens ? ` think=${usage.thoughtTokens}` : ''}${usage.cachedTokens ? ` cache=${usage.cachedTokens}` : ''} total=${usage.totalTokens}`);
+      };
+
+      if (res.destroyed || res.closed || res.writableEnded) {
+        r.stream?.destroy();
+        return;
+      }
+
+      if (wantsStream) {
+        const streamId = speedTracker.startStream({ model: targetModel, startedAt: started });
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+          'access-control-allow-origin': '*',
+        });
+        const abortStream = createV1InternalToAnthropicStream({
+          res,
+          upstreamStream: r.stream,
+          headers: r.headers,
+          model: requestedModel || targetModel,
+          telemetryModel: targetModel,
+          sessionId: convKey || 'mathmodel-default',
+          signatureCache,
+          onProgress: (prog) => speedTracker.recordProgress(streamId, prog),
+          onUsage: recordOfficialUsage,
+          onEnd: (fin) => speedTracker.endStream(streamId, fin),
+        });
+        res.once('close', () => {
+          if (!res.writableEnded) abortStream();
+        });
+        log(`POST ${pathname} (${targetModel}) -> 200 stream via Official Gemini API${px.proxyName ? ` [proxy: ${px.proxyName}]` : ''} (${Date.now() - started}ms)`);
+        return;
+      }
+
+      const streamId = speedTracker.startStream({ model: targetModel, startedAt: started });
+      let decodedText;
+      try {
+        const rawRespBuf = await readStreamBuffer(r.stream, 16 * 1024 * 1024);
+        decodedText = decompressResponseBuffer(rawRespBuf, r.headers?.['content-encoding']).toString('utf8');
+      } catch (err) {
+        speedTracker.endStream(streamId, { model: targetModel, usage: null, endedAt: Date.now() });
+        throw err;
+      }
+
+      let v1Json;
+      try {
+        v1Json = JSON.parse(decodedText);
+      } catch {
+        speedTracker.endStream(streamId, { model: targetModel, usage: null, endedAt: Date.now() });
+        sendAnthropicJson(res, 502, formatAnthropicError(502, 'invalid JSON from Gemini generateContent', 'api_error'));
+        return;
+      }
+
+      const built = buildAnthropicNonStreamingResponse(v1Json, {
+        model: requestedModel || targetModel,
+        sessionId: convKey || 'mathmodel-default',
+        signatureCache,
+      });
+      if (built.usage) recordOfficialUsage({ model: targetModel, usage: built.usage });
+      speedTracker.endStream(streamId, { model: targetModel, usage: built.usage, endedAt: Date.now() });
+      sendAnthropicJson(res, 200, built.message);
+      log(`POST ${pathname} (${targetModel}) -> 200 sync via Official Gemini API${px.proxyName ? ` [proxy: ${px.proxyName}]` : ''} (${Date.now() - started}ms)`);
+      return;
+    }
+
+    const targetModel = resolvePoolModelId(requestedModel, state.pool);
+    const upstreamPath = wantsStream ? '/v1internal:streamGenerateContent?alt=sse' : '/v1internal:generateContent';
+
+    const chosen = chooseAccount(convKey, targetModel);
+    if (chosen.reason === 'no-capable-account') {
+      const capable = state.pool.accounts.filter((a) => !a.disabled && accountSupportsModel(a, targetModel));
+      if (!capable.length) {
+        sendAnthropicJson(res, 404, formatAnthropicError(404, `没有账号可以调用模型 ${targetModel}`, 'not_found_error'));
+        return;
+      }
+    }
+    if (!chosen.account) {
+      sendAnthropicJson(res, 503, formatAnthropicError(503, 'account pool empty', 'api_error'));
+      return;
+    }
+
+    const tried = new Set();
+    const triedReasons = new Map();
+
+    async function attemptAnthropic(account, reason) {
+      tried.add(account.id);
+      const releaseInFlight = incInFlight(account.id);
+      try {
+        const px = await resolveRelayProxy(account);
+        const tok = await accessTokenFor(account, { proxyUrl: px.proxyUrl });
+        if (!tok.ok) {
+          releaseInFlight();
+          log(`token failed for ${account.email}: ${tok.error}${tok.network ? ' (network)' : ''}`);
+          persistAccountPatch(account.id, {
+            quota: { tokenDead: Boolean(tok.tokenDead), network: Boolean(tok.network), error: tok.error },
+          });
+          if (tok.network) return { retry: true, reason: 'token-network' };
+          return { retry: !tok.tokenDead, reason: 'token' };
+        }
+
+        const projectId = await resolveAccountProjectId(account, tok.token, px.proxyUrl);
+        const v1Payload = translateAnthropicToV1Internal({ ...parsedBody, model: targetModel }, {
+          projectId,
+          sessionId: convKey || 'mathmodel-default',
+          signatureCache,
+          pool: state.pool,
+        });
+        const v1Buf = Buffer.from(JSON.stringify(v1Payload), 'utf8');
+
+        noteUsage(account, pathname, px.proxyName);
+        const headers = {
+          authorization: `Bearer ${tok.token}`,
+          'content-type': 'application/json',
+          'user-agent': DEFAULT_UA,
+          accept: wantsStream ? 'text/event-stream' : 'application/json',
+        };
+
+        const r = await proxyOnce({
+          method: 'POST',
+          path: upstreamPath,
+          headers,
+          bodyBuf: v1Buf,
+          proxyUrl: px.proxyUrl,
+        });
+
+        if (r.status === 0) {
+          if (px.proxyUrl) invalidateMihomoAliveCache(state.dataDir);
+          releaseInFlight();
+          state.stats.failures++;
+          log(`anthropic transport error on ${account.email}: ${r.error}`);
+          if (tried.size < usableAccounts().length) return { retry: true, reason: 'transport' };
+          sendAnthropicJson(res, 502, formatAnthropicError(502, r.error || 'upstream unreachable', 'api_error'));
+          return { done: true };
+        }
+
+        if (r.status === 429 || r.status === 403) {
+          const peek = await peekStream(r.stream, 8192, 4000);
+          releaseInFlight();
+          const brief = String(peek || '').replace(/\s+/g, ' ').slice(0, 220);
+          log(`anthropic upstream ${r.status} on ${account.email}: ${brief}`);
+          const verdict = noteUpstreamStatus(account, r.status, upstreamPath, peek);
+          if (verdict === 'suspended') return { retry: true, reason: 'tos-suspended' };
+          if (verdict === 'restricted') return { retry: true, reason: 'http-403-restricted' };
+          return { retry: true, reason: `http-${r.status}` };
+        }
+
+        if (r.status >= 500 && tried.size < usableAccounts().length) {
+          r.stream?.resume();
+          releaseInFlight();
+          log(`anthropic upstream ${r.status} on ${account.email}; trying another account`);
+          return { retry: true, reason: 'upstream-5xx' };
+        }
+
+        if (r.status === 404 && tried.size < usableAccounts().length) {
+          r.stream?.resume();
+          releaseInFlight();
+          log(`anthropic upstream 404 on ${account.email} for ${targetModel}; trying another account`);
+          return { retry: true, reason: 'upstream-404' };
+        }
+
+        if (r.status >= 400) {
+          let errText = '';
+          try {
+            const rawErrBuf = await readStreamBuffer(r.stream, 2 * 1024 * 1024);
+            errText = decompressResponseBuffer(rawErrBuf, r.headers?.['content-encoding']).toString('utf8');
+          } catch {
+            errText = `upstream HTTP ${r.status}`;
+          }
+          releaseInFlight();
+          let msg = errText;
+          try {
+            const j = JSON.parse(errText);
+            msg = j?.error?.message || j?.message || errText;
+          } catch { /* plain text */ }
+          log(`anthropic upstream ${r.status} on ${account.email} (${targetModel}): ${String(msg).replace(/\s+/g, ' ').slice(0, 320)}`);
+          sendAnthropicJson(res, r.status, formatAnthropicError(r.status, msg));
+          return { done: true };
+        }
+
+        if (convKey) pin(convKey, account.id);
+        const shouldUpdateGlobalActive = !state.activeId
+          || reason === 'failover'
+          || (!convKey && state.activeId !== account.id)
+          || (multiConvMode() === 'shared' && reason !== 'bound' && state.activeId !== account.id);
+        if (shouldUpdateGlobalActive && state.activeId !== account.id) {
+          const prev = accountById(state.activeId)?.email ?? null;
+          state.activeId = account.id;
+          state.lastSwitchAt = Date.now();
+          state.stats.switched++;
+          log(`routed to ${account.email} (${reason}) was=${prev ?? 'none'} ${pathname} (${targetModel}) -> ${r.status}`);
+        }
+
+        const recordAcctUsage = ({ model, usage }) => {
+          reloadTokenUsageIfChanged();
+          recordTokenUsage(state.tokenUsage, {
+            accountId: account.id,
+            email: account.email,
+            model,
+            usage,
+          });
+          const accStat = state.stats.byAccount[account.id];
+          if (accStat) accStat.totalTokens = (accStat.totalTokens || 0) + usage.totalTokens;
+          tokenUsageDirty = true;
+          flushTokenUsageNow();
+          log(`tokens ${account.email} ${model}: in=${usage.inputTokens} out=${usage.outputTokens}${usage.thoughtTokens ? ` think=${usage.thoughtTokens}` : ''}${usage.cachedTokens ? ` cache=${usage.cachedTokens}` : ''} total=${usage.totalTokens}`);
+        };
+
+        if (res.destroyed || res.closed || res.writableEnded) {
+          releaseInFlight();
+          r.stream?.destroy();
+          return { done: true };
+        }
+
+        if (wantsStream) {
+          const streamId = speedTracker.startStream({ model: targetModel, startedAt: started });
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+            'access-control-allow-origin': '*',
+          });
+          const abortStream = createV1InternalToAnthropicStream({
+            res,
+            upstreamStream: r.stream,
+            headers: r.headers,
+            model: requestedModel || targetModel,
+            telemetryModel: targetModel,
+            sessionId: convKey || 'mathmodel-default',
+            signatureCache,
+            onProgress: (prog) => speedTracker.recordProgress(streamId, prog),
+            onUsage: recordAcctUsage,
+            onEnd: (fin) => {
+              releaseInFlight();
+              speedTracker.endStream(streamId, fin);
+            },
+          });
+          res.once('close', () => {
+            releaseInFlight();
+            if (!res.writableEnded) abortStream();
+          });
+          res.once('finish', releaseInFlight);
+          log(`POST ${pathname} (${targetModel}) -> 200 stream via ${account.email}${px.proxyName ? ` [proxy: ${px.proxyName}]` : ''} (${Date.now() - started}ms)`);
+          return { done: true };
+        }
+
+        const streamId = speedTracker.startStream({ model: targetModel, startedAt: started });
+        let decodedText;
+        try {
+          const rawRespBuf = await readStreamBuffer(r.stream, 16 * 1024 * 1024);
+          decodedText = decompressResponseBuffer(rawRespBuf, r.headers?.['content-encoding']).toString('utf8');
+        } catch (err) {
+          speedTracker.endStream(streamId, { model: targetModel, usage: null, endedAt: Date.now() });
+          throw err;
+        }
+        releaseInFlight();
+
+        let v1Json;
+        try {
+          v1Json = JSON.parse(decodedText);
+        } catch {
+          speedTracker.endStream(streamId, { model: targetModel, usage: null, endedAt: Date.now() });
+          sendAnthropicJson(res, 502, formatAnthropicError(502, 'invalid JSON from upstream generateContent', 'api_error'));
+          return { done: true };
+        }
+
+        const built = buildAnthropicNonStreamingResponse(v1Json, {
+          model: requestedModel || targetModel,
+          sessionId: convKey || 'mathmodel-default',
+          signatureCache,
+        });
+        if (built.usage) recordAcctUsage({ model: targetModel, usage: built.usage });
+        speedTracker.endStream(streamId, { model: targetModel, usage: built.usage, endedAt: Date.now() });
+        sendAnthropicJson(res, 200, built.message);
+        log(`POST ${pathname} (${targetModel}) -> 200 sync via ${account.email}${px.proxyName ? ` [proxy: ${px.proxyName}]` : ''} (${Date.now() - started}ms)`);
+        return { done: true };
+      } catch (err) {
+        releaseInFlight();
+        throw err;
+      }
+    }
+
+    let current = chosen.account;
+    let reason = chosen.reason;
+    const maxAttempts = Math.max(1, (state.pool?.accounts || []).filter((a) => !a.disabled && !a.quota?.tokenDead).length);
+    for (let i = 0; i < maxAttempts; i++) {
+      const r = await attemptAnthropic(current, reason);
+      if (r.done) return;
+      triedReasons.set(current.id, r.reason);
+      if (!r.retry) {
+        sendAnthropicJson(res, 503, formatAnthropicError(503, 'no usable account', 'api_error'));
+        return;
+      }
+      const next = pickBest([...tried], targetModel);
+      if (!next) {
+        const networkOnly = isAllNetworkFailures(tried, triedReasons);
+        const st = networkOnly ? 502 : 429;
+        sendAnthropicJson(res, st, formatAnthropicError(
+          st,
+          networkOnly
+            ? 'cannot reach Google (network unreachable)'
+            : `all pooled accounts exhausted (tried ${tried.size})`
+        ));
+        return;
+      }
+      log(`anthropic failover: ${current.email} -> ${next.email} (${r.reason})`);
+      current = next;
+      reason = 'failover';
+    }
+    const anthExhaustNet = isAllNetworkFailures(tried, triedReasons);
+    sendAnthropicJson(
+      res,
+      anthExhaustNet ? 502 : 429,
+      formatAnthropicError(anthExhaustNet ? 502 : 429, anthExhaustNet ? 'cannot reach Google (network unreachable)' : 'failover budget exhausted')
+    );
     return;
   }
 
@@ -1045,8 +1853,18 @@ const server = createServer(async (req, res) => {
   state.stats.requests++;
 
   if (isIdentityRequest(path)) {
-    const passthrough = await proxyPassthrough({ req, path, bodyBuf, res });
+    const passthrough = await proxyPassthrough({ req, path, bodyBuf, res, preserveUa: isCompliantMode() });
     log(`${req.method} ${path} -> ${passthrough.status} (identity, own token${passthrough.proxyName ? `, proxy: ${passthrough.proxyName}` : ''}) in ${Date.now() - started}ms`);
+    return;
+  }
+
+  if (isCompliantMode()) {
+    if (!loggedLegacyCloudCodeWarning) {
+      loggedLegacyCloudCodeWarning = true;
+      log('compliant mode: passing through caller-authenticated request transparently (no OAuth token swap). Relaunch Antigravity via launch.ps1 to remove CLOUD_CODE_URL.');
+    }
+    const passthrough = await proxyPassthrough({ req, path, bodyBuf, res, tapUsage: true, preserveUa: true });
+    log(`${req.method} ${path} -> ${passthrough.status} (compliant passthrough, own auth${passthrough.proxyName ? `, proxy: ${passthrough.proxyName}` : ''}) in ${Date.now() - started}ms`);
     return;
   }
 
@@ -1080,6 +1898,7 @@ const server = createServer(async (req, res) => {
   }
 
   const tried = new Set();
+  const triedReasons = new Map();
 
   async function attempt(account, reason) {
     tried.add(account.id);
@@ -1104,7 +1923,16 @@ const server = createServer(async (req, res) => {
 
       noteUsage(account, path, px.proxyName);
       const headers = buildHeaders(req.headers, tok.token);
-      const r = await proxyOnce({ method: req.method, path, headers, bodyBuf, proxyUrl: px.proxyUrl });
+      let outboundBody = bodyBuf;
+      if (parsedBody && typeof parsedBody.project === 'string') {
+        const acctProject = await resolveAccountProjectId(account, tok.token, px.proxyUrl);
+        if (acctProject && acctProject !== 'aicode-consumers' && acctProject !== parsedBody.project) {
+          outboundBody = Buffer.from(JSON.stringify({ ...parsedBody, project: acctProject }), 'utf8');
+          delete headers['content-encoding'];
+          headers['content-type'] = 'application/json';
+        }
+      }
+      const r = await proxyOnce({ method: req.method, path, headers, bodyBuf: outboundBody, proxyUrl: px.proxyUrl });
 
       if (r.status === 404) {
         const enc = req.headers['content-encoding'] || 'none';
@@ -1175,13 +2003,25 @@ const server = createServer(async (req, res) => {
       const respHeaders = { ...(r.headers ?? {}) };
       delete respHeaders['set-cookie'];
 
+      if (res.destroyed || res.closed || res.writableEnded) {
+        releaseInFlight();
+        r.stream?.destroy();
+        return { done: true };
+      }
+
       if (r.status >= 200 && r.status < 300 && /generateContent|streamGenerateContent/i.test(path)) {
+        const streamId = speedTracker.startStream({ model: modelId, startedAt: started });
         attachUsageTap(r.stream, {
           path,
           headers: r.headers,
           requestModel: modelId,
+          onProgress: (prog) => speedTracker.recordProgress(streamId, prog),
+          onEnd: (fin) => {
+            releaseInFlight();
+            speedTracker.endStream(streamId, fin);
+          },
           onUsage: ({ model, usage }) => {
-            if (!state.tokenUsage) state.tokenUsage = loadTokenUsage(state.dataDir);
+            reloadTokenUsageIfChanged();
             recordTokenUsage(state.tokenUsage, {
               accountId: account.id,
               email: account.email,
@@ -1204,6 +2044,8 @@ const server = createServer(async (req, res) => {
       res.once('finish', releaseInFlight);
       res.writeHead(r.status, filterResponseHeaders(respHeaders));
       r.stream.pipe(res);
+      r.stream.once('end', releaseInFlight);
+      r.stream.once('close', releaseInFlight);
       r.stream.on('error', () => {
         releaseInFlight();
         res.end();
@@ -1223,6 +2065,7 @@ const server = createServer(async (req, res) => {
   for (let i = 0; i < maxAttempts; i++) {
     const r = await attempt(current, reason);
     if (r.done) return;
+    triedReasons.set(current.id, r.reason);
     if (!r.retry) {
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { code: 503, message: 'no usable account', status: 'UNAVAILABLE' } }));
@@ -1230,10 +2073,7 @@ const server = createServer(async (req, res) => {
     }
     const next = pickBest([...tried], modelId);
     if (!next) {
-      const networkOnly = [...tried].every((id) => {
-        const a = state.pool.accounts.find((x) => x.id === id);
-        return a?.quota?.network;
-      });
+      const networkOnly = isAllNetworkFailures(tried, triedReasons);
       res.writeHead(networkOnly ? 502 : 429, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         error: {
@@ -1251,8 +2091,15 @@ const server = createServer(async (req, res) => {
     reason = 'failover';
   }
 
-  res.writeHead(429, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ error: { code: 429, message: 'failover budget exhausted', status: 'RESOURCE_EXHAUSTED' } }));
+  const v1ExhaustNet = isAllNetworkFailures(tried, triedReasons);
+  res.writeHead(v1ExhaustNet ? 502 : 429, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({
+    error: {
+      code: v1ExhaustNet ? 502 : 429,
+      message: v1ExhaustNet ? 'cannot reach Google (network unreachable)' : 'failover budget exhausted',
+      status: v1ExhaustNet ? 'UNAVAILABLE' : 'RESOURCE_EXHAUSTED',
+    },
+  }));
 });
 
 function filterResponseHeaders(h) {
@@ -1480,20 +2327,31 @@ export async function startRelay({
   appProxyPort = APP_PROXY_PORT,
   host = HOST,
   upstream = UPSTREAM,
+  geminiApiBase: nextGeminiApiBase = GEMINI_PUBLIC_BASE_DEFAULT,
   pool = null,
   dataDir = DATA_DIR,
   onLog = null,
 } = {}) {
+  shuttingDown = false;
+  loggedLegacyCloudCodeWarning = false;
   state.dataDir = dataDir || DATA_DIR;
-  state.tokenUsage = loadTokenUsage(state.dataDir);
+  state.poolInjected = Boolean(pool);
+  tokenUsageSig = null;
+  reloadTokenUsageIfChanged();
   try {
     state.proxyStore = loadProxyStore(state.dataDir);
     state.proxyRuntime = readProxyRuntime(state.dataDir);
   } catch { /* optional */ }
-  if (pool) state.pool = pool;
-  else state.pool = loadPool();
+  if (pool) {
+    state.pool = pool;
+    tokenCache.clear();
+    affinity.clear();
+  } else {
+    state.pool = loadPool();
+  }
 
   if (upstream) upstreamBase = upstream;
+  if (nextGeminiApiBase) geminiApiBase = nextGeminiApiBase;
   if (onLog) logSink = onLog;
 
   state.startedAt = new Date().toISOString();
@@ -1501,10 +2359,17 @@ export async function startRelay({
   const usable = usableAccounts();
   if (!state.activeId && usable.length) state.activeId = usable[0].id;
 
-  warmTokenCache(state.pool.accounts).catch(() => {});
+  if (!isCompliantMode()) {
+    warmTokenCache(state.pool.accounts).catch(() => {});
+  }
+  resolveAppProxy().catch(() => {});
 
-  log(`relay starting: ${usable.length} usable of ${state.pool.accounts.length} accounts, port ${port}, upstream ${upstreamBase}`);
-  if (!usable.length) log('WARNING: pool has no usable account; requests will fail until one is added');
+  if (isCompliantMode()) {
+    log(`relay starting (mode=compliant): bridge=http://${host}:${port}, appProxyPort=${appProxyPort}`);
+  } else {
+    log(`relay starting: ${usable.length} usable of ${state.pool.accounts.length} accounts, port ${port}, upstream ${upstreamBase}`);
+    if (!usable.length) log('WARNING: pool has no usable account; requests will fail until one is added');
+  }
 
   if (!pruneTimer) pruneTimer = setInterval(pruneAffinity, 60000);
 
@@ -1514,7 +2379,11 @@ export async function startRelay({
       server.removeListener('error', reject);
       const addr = server.address();
       log(`listening on http://${host}:${addr.port}`);
-      log(`point Antigravity at this relay with: CLOUD_CODE_URL=http://${host}:${addr.port}`);
+      if (isCompliantMode()) {
+        log(`compliant network proxy mode active; use app proxy for HTTP_PROXY/HTTPS_PROXY`);
+      } else {
+        log(`point Antigravity at this relay with: CLOUD_CODE_URL=http://${host}:${addr.port}`);
+      }
       resolve(addr);
     });
   });
@@ -1556,6 +2425,7 @@ export async function startRelay({
     appProxyPort: state.appProxy.port,
     appProxyUrl: state.appProxy.url,
     buildId: RELAY_BUILD_ID,
+    complianceMode: isCompliantMode() ? 'compliant' : 'legacy',
   };
 }
 
@@ -1563,9 +2433,22 @@ export async function stopRelay() {
   if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; }
   flushTokenUsageNow();
   const closers = [];
-  if (server.listening) closers.push(new Promise((resolve) => server.close(resolve)));
-  if (appProxyServer.listening) closers.push(new Promise((resolve) => appProxyServer.close(resolve)));
-  await Promise.all(closers);
+  if (server.listening) {
+    closers.push(new Promise((resolve) => server.close(resolve)));
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+  }
+  if (appProxyServer.listening) {
+    closers.push(new Promise((resolve) => appProxyServer.close(resolve)));
+    appProxyServer.closeIdleConnections?.();
+    appProxyServer.closeAllConnections?.();
+  }
+  if (closers.length) {
+    await Promise.race([
+      Promise.all(closers),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]);
+  }
   state.appProxy.port = null;
   state.appProxy.url = null;
 }
@@ -1578,6 +2461,18 @@ export async function connectRemoteRelay(url) {
     if (!r.ok) return null;
     const info = await r.json();
     return { url, ...info, remote: true };
+  } catch {
+    return null;
+  }
+}
+
+export async function remoteTokenSpeed(url) {
+  try {
+    const r = await fetch(`${url.replace(/\/$/, '')}/__pool/speed`, {
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!r.ok) return null;
+    return await r.json().catch(() => null);
   } catch {
     return null;
   }
@@ -1606,6 +2501,8 @@ export async function remoteSyncPool(url, pool, sidecar = null, { unbanIds = [],
       body: JSON.stringify({
         sidecar: sidecar ? { port: sidecar.port, token: sidecar.token } : undefined,
         activeId: pool.activeId ?? null,
+        complianceMode: pool.settings?.complianceMode === 'compliant' ? 'compliant' : 'legacy',
+        geminiApiKey: typeof pool.settings?.geminiApiKey === 'string' ? pool.settings.geminiApiKey : '',
         multiConversationMode: pool.settings?.multiConversationMode ?? 'isolate',
         conversationBindings: pool.conversationBindings ?? {},
         proxyStore: proxyStore || undefined,
@@ -1674,6 +2571,7 @@ export async function remoteResetTokenUsage(url, accountId = null) {
 }
 
 export function relayStatus() {
+  reloadTokenUsageIfChanged();
   const activeConvs = [];
   const seen = new Set();
   for (const [k, accId] of state.bindings) {
@@ -1698,8 +2596,14 @@ export function relayStatus() {
   }
   return {
     listening: server.listening,
+    shuttingDown,
     port: server.listening ? server.address()?.port ?? null : null,
     buildId: RELAY_BUILD_ID,
+    complianceMode: isCompliantMode() ? 'compliant' : 'legacy',
+    rawOAuthProxyDisabled: isCompliantMode(),
+    geminiApiConfigured: Boolean(resolveOfficialGeminiApiKey(null)),
+    termsUrl: OFFICIAL_TERMS_URL,
+    appealUrl: OFFICIAL_APPEAL_URL,
     appProxyPort: state.appProxy.port,
     appProxyUrl: state.appProxy.url,
     appProxy: state.appProxy,
@@ -1713,8 +2617,13 @@ export function relayStatus() {
     tokenUsageUpdatedAt: state.tokenUsage?.updatedAt ?? null,
     tokenUsageSummary: summarizePoolTokenUsage(state.tokenUsage),
     tokenUsageByRange: summarizePoolTokenUsageByRange(state.tokenUsage),
+    tokenSpeed: speedTracker.getSnapshot(),
     affinitySize: affinity.size,
   };
+}
+
+export function relayTokenSpeed() {
+  return speedTracker.getSnapshot();
 }
 
 export function relayBindConversation(conversationId, accountId = null) {
@@ -1736,7 +2645,7 @@ export function relayBindConversation(conversationId, accountId = null) {
   affinity.set(key, { accountId, lastSeen: Date.now() });
   state.pool.conversationBindings = state.pool.conversationBindings || {};
   state.pool.conversationBindings[key] = accountId;
-  accessTokenFor(acct).catch(() => {});
+  if (!isCompliantMode()) accessTokenFor(acct).catch(() => {});
   log(`conversation ${key} bound -> ${acct.email}`);
   return {
     ok: true,
@@ -1756,18 +2665,22 @@ export function relaySetActive(accountId) {
   state.activeId = accountId;
   state.lastSwitchAt = Date.now();
 
+  const now = Date.now();
   for (const [k, v] of affinity) {
-    if (v.accountId === previous) affinity.delete(k);
+    if (state.bindings.has(k)) continue;
+    if (v.accountId === previous || v.accountId !== accountId) {
+      affinity.set(k, { accountId, lastSeen: now });
+    }
   }
 
-  accessTokenFor(acct).catch(() => {});
+  if (!isCompliantMode()) accessTokenFor(acct).catch(() => {});
 
   log(`relay active -> ${acct.email} (was ${state.pool.accounts.find((a) => a.id === previous)?.email ?? 'none'})`);
   return { ok: true, email: acct.email, previousId: previous };
 }
 
 export function relayResetTokenUsage(accountId = null) {
-  if (!state.tokenUsage) state.tokenUsage = loadTokenUsage(state.dataDir);
+  reloadTokenUsageIfChanged();
   resetTokenUsage(state.tokenUsage, { accountId: accountId || null });
   tokenUsageDirty = true;
   flushTokenUsageNow();
@@ -1775,6 +2688,7 @@ export function relayResetTokenUsage(accountId = null) {
     state.stats.byAccount[accountId].totalTokens = 0;
   } else if (!accountId) {
     for (const st of Object.values(state.stats.byAccount)) st.totalTokens = 0;
+    speedTracker.reset();
   }
   log(`token usage reset (${accountId ? `account=${accountId}` : 'all'})`);
   return { ok: true, accountId: accountId || null };

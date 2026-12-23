@@ -47,9 +47,9 @@ export function listEndpointFiles() {
   return out;
 }
 
-function envEndpoint() {
-  const rawAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+export function envEndpoint(env = process.env) {
+  const rawAddr = env.ANTIGRAVITY_LS_ADDRESS;
+  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN;
   if (!rawAddr || !csrfToken) return null;
   let host = '127.0.0.1';
   let httpPort = null;
@@ -64,7 +64,40 @@ function envEndpoint() {
     }
   }
   if (!Number.isFinite(httpPort) || httpPort <= 0) return null;
-  return { file: 'env:ANTIGRAVITY_LS_ADDRESS', host, httpPort, csrfToken };
+  const lsVersion = typeof env.ANTIGRAVITY_LS_VERSION === 'string' && env.ANTIGRAVITY_LS_VERSION.trim()
+    ? env.ANTIGRAVITY_LS_VERSION.trim().replace(/^hub-/, '')
+    : undefined;
+  return { file: 'env:ANTIGRAVITY_LS_ADDRESS', host, httpPort, csrfToken, ...(lsVersion ? { lsVersion } : {}) };
+}
+
+export function buildEndpointCandidates({
+  fromEnv = envEndpoint(),
+  descriptors = listEndpointFiles(),
+} = {}) {
+  const candidates = [];
+  const seenFiles = new Set();
+  const list = Array.isArray(descriptors) ? descriptors : [];
+
+  // Antigravity 2.40.0 enables scoped sidecar CSRF tokens in env (`principal="sidecar"`),
+  // whereas hub_<port>.json holds the full admin token + lsVersion for that same port.
+  if (fromEnv) {
+    const matched = list.find((d) => Number(d?.httpPort) === Number(fromEnv.httpPort) && d?.csrfToken);
+    if (matched) {
+      seenFiles.add(matched.file);
+      candidates.push({
+        ...matched,
+        file: `${matched.file} (matched env)`,
+        host: matched.host || fromEnv.host,
+        lsVersion: matched.lsVersion || fromEnv.lsVersion,
+      });
+    }
+    candidates.push(fromEnv);
+  }
+  for (const d of list.slice(0, 8)) {
+    if (d?.file && seenFiles.has(d.file)) continue;
+    candidates.push(d);
+  }
+  return candidates;
 }
 
 async function timedFetch(url, opts, ms) {
@@ -133,10 +166,7 @@ export async function getLiveEndpoint({ force = false } = {}) {
   const now = Date.now();
   if (!force && cached && now - cachedAt < ENDPOINT_TTL_MS) return cached;
 
-  const candidates = [];
-  const fromEnv = envEndpoint();
-  if (fromEnv) candidates.push(fromEnv);
-  candidates.push(...listEndpointFiles().slice(0, 8));
+  const candidates = buildEndpointCandidates();
 
   for (const ep of candidates) {
     if (!(await checkHealth(ep.httpPort, HEALTH_TIMEOUT_MS, ep.host || '127.0.0.1'))) continue;
@@ -254,13 +284,40 @@ export function geminiHeadroom(buckets = [], models = []) {
   };
   const five = pick('gemini-5h');
   const week = pick('gemini-weekly');
+  const modelMin = pick('gemini-model-min');
 
   const candidates = [five, week].filter((v) => v !== null);
-  const headroom = candidates.length ? Math.min(...candidates) : null;
-  const binding = headroom === null ? null
+  let headroom = candidates.length ? Math.min(...candidates) : null;
+  let binding = headroom === null ? null
     : (five !== null && week !== null)
       ? (five <= week ? 'gemini-5h' : 'gemini-weekly')
       : (five !== null ? 'gemini-5h' : 'gemini-weekly');
+
+  if (headroom === null) {
+    let fallbackFrac = (modelMin !== null && modelMin !== undefined) ? Number(modelMin) : null;
+    if (fallbackFrac === null || !Number.isFinite(fallbackFrac)) {
+      const bucketFracs = (Array.isArray(buckets) ? buckets : [])
+        .filter((b) => /^gemini-/i.test(String(b?.bucketId || ''))
+          && b?.remainingFraction !== null
+          && b?.remainingFraction !== undefined
+          && Number.isFinite(Number(b.remainingFraction)))
+        .map((b) => Number(b.remainingFraction));
+      if (bucketFracs.length > 0) fallbackFrac = Math.min(...bucketFracs);
+    }
+    if (fallbackFrac === null || !Number.isFinite(fallbackFrac)) {
+      const modelFracs = (Array.isArray(models) ? models : [])
+        .filter((m) => /^gemini-/i.test(String(m?.modelId || ''))
+          && m?.remainingFraction !== null
+          && m?.remainingFraction !== undefined
+          && Number.isFinite(Number(m.remainingFraction)))
+        .map((m) => Number(m.remainingFraction));
+      if (modelFracs.length > 0) fallbackFrac = Math.min(...modelFracs);
+    }
+    if (fallbackFrac !== null && Number.isFinite(fallbackFrac)) {
+      headroom = fallbackFrac;
+      binding = 'model-fallback';
+    }
+  }
 
   return {
     fiveHour: five,
@@ -288,4 +345,4 @@ export async function restartLanguageServer(ep = null) {
   return rpc(e, 'Restart', {}, 10000);
 }
 
-export const _internals = { DAEMON_DIR, mask };
+export const _internals = { DAEMON_DIR, mask, envEndpoint, buildEndpointCandidates };

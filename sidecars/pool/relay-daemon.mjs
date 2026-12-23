@@ -21,7 +21,6 @@ import { DATA_DIR } from './lib/pool.mjs';
 import {
   loadProxyStore, findCoreBinary, syncProxyCore,
 } from './lib/proxy-manager.mjs';
-import { getPatchStatus, applyAllPatches, isAntigravityRunning } from './lib/autopatch.mjs';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -51,9 +50,10 @@ function writeMarker(info) {
       buildId: RELAY_BUILD_ID,
       upstream: UPSTREAM,
       mode: 'standalone',
+      complianceMode: info.complianceMode ?? 'legacy',
       pid: process.pid,
       writtenAt: new Date().toISOString(),
-      note: 'Standalone relay daemon. launch.bat starts this before Antigravity so hot switching works across restarts.',
+      note: 'Compliant network proxy & official Gemini API bridge daemon. Set HTTP_PROXY/HTTPS_PROXY to appProxyUrl.',
     }, null, 2), 'utf8');
   } catch { /* best effort */ }
 }
@@ -151,9 +151,10 @@ async function main() {
           buildId: j.buildId,
           upstream: UPSTREAM,
           mode: 'standalone',
+          complianceMode: j.complianceMode ?? 'legacy',
           pid: j.pid || readSavedMarkerPid() || null,
           writtenAt: new Date().toISOString(),
-          note: 'Standalone relay daemon. launch.bat starts this before Antigravity so hot switching works across restarts.',
+          note: 'Compliant network proxy & official Gemini API bridge daemon. Set HTTP_PROXY/HTTPS_PROXY to appProxyUrl.',
         }, null, 2), 'utf8');
       } catch { /* ignore */ }
       process.exit(0);
@@ -169,33 +170,14 @@ async function main() {
   console.log(`relay daemon ready on ${info.url} (appProxy=${info.appProxyUrl || 'none'}, build=${RELAY_BUILD_ID}, pid ${process.pid})`);
 
   let restarting = false;
+  let shuttingDown = false;
   let lastMihomoCheck = 0;
-  let lastAutopatchCheck = 0;
   const watchdog = setInterval(async () => {
     if (Date.now() - lastMihomoCheck > 30000) {
       lastMihomoCheck = Date.now();
       ensureMihomoReady().catch(() => {});
     }
-    if (process.platform === 'win32' && Date.now() - lastAutopatchCheck > 15000) {
-      lastAutopatchCheck = Date.now();
-      try {
-        const ps = getPatchStatus({ dataDir: DATA_DIR });
-        if (ps.installed && (ps.needsRepatch || ps.staged) && !isAntigravityRunning()) {
-          const res = applyAllPatches({
-            dataDir: DATA_DIR,
-            stageOnly: false,
-            ensureUpdate: true,
-            log: (m) => console.log(`[autopatch] ${m}`),
-          });
-          if (res.ok) {
-            console.log(`[autopatch] unlocked swap complete (v${res.version}, asar=${res.asar?.status}, ls=${res.ls?.status})`);
-          }
-        }
-      } catch (e) {
-        console.error(`[autopatch] daemon check error: ${e?.message || e}`);
-      }
-    }
-    if (restarting) return;
+    if (shuttingDown || relayStatus().shuttingDown || restarting) return;
     if (relayStatus().listening) return;
     restarting = true;
     console.error('relay stopped listening; restarting in place');
@@ -226,10 +208,14 @@ async function main() {
 
   process.on('SIGTERM', () => {
     console.log('SIGTERM');
+    shuttingDown = true;
+    clearInterval(watchdog);
     stopRelay().catch(() => {}).finally(() => process.exit(0));
   });
   process.on('SIGINT', () => {
     console.log('SIGINT');
+    shuttingDown = true;
+    clearInterval(watchdog);
     stopRelay().catch(() => {}).finally(() => process.exit(0));
   });
 
